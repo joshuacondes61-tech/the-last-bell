@@ -130,7 +130,7 @@ function loadSettings(): GameSettings {
   } catch {
     // ignore
   }
-  return { ...DEFAULT_SETTINGS };
+  return { ...DEFAULT_SETTINGS, graphics: matchMedia('(any-pointer: coarse)').matches ? 'medium' : DEFAULT_SETTINGS.graphics };
 }
 
 function formatClock(sec: number): string {
@@ -173,6 +173,12 @@ function GameShell() {
   const mpRef = useRef<MultiplayerClient | null>(null);
   const voiceRef = useRef<ProximityVoiceManager | null>(null);
 
+  const [engineStatus, setEngineStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [engineError, setEngineError] = useState('');
+  const [networkStatus, setNetworkStatus] = useState<'idle' | 'connecting' | 'online' | 'reconnecting'>('idle');
+  const pendingRoom = useRef(false);
+  const activeMatch = useRef<string | null>(null);
+  const [soloDifficulty, setSoloDifficulty] = useState<DifficultyLevel>('normal');
   const [phase, setPhase] = useState<GamePhase>('menu');
   const [modal, setModal] = useState<OverlayModal>('none');
   const [settings, setSettings] = useState<GameSettings>(loadSettings);
@@ -195,6 +201,8 @@ function GameShell() {
   const [micMuted, setMicMuted] = useState(true);
   const [voiceNotice, setVoiceNotice] = useState('Microphone off');
   const [endResult, setEndResult] = useState<EndResult | null>(null);
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
   const [jumpscare, setJumpscare] = useState<{ id: number; intensity: number } | null>(null);
 
   const showToast = (msg: string) => {
@@ -258,7 +266,7 @@ function GameShell() {
           document.exitPointerLock?.();
         }
         void recordMatchResult({
-          profile,
+          profile: profileRef.current,
           roomCode: mpRef.current?.roomCode || 'SOLO',
           mode: mpRef.current?.roomCode ? 'escape' : 'solo',
           outcome: outcome === 'victory' ? 'escaped' : 'eliminated',
@@ -271,37 +279,66 @@ function GameShell() {
           if (!auth.currentUser) {
             localStorage.setItem('tlb_guest_profile', JSON.stringify(updated));
           }
-        });
+        }).catch(() => showToast('Match completed, but profile syncing failed.'));
       },
     });
     engineRef.current = engine;
-    void engine.init().then((rType) => setRendererType(rType));
+    let disposed = false;
+    void engine.init().then((rType) => {
+      if (!disposed) { setRendererType(rType); setEngineStatus('ready'); }
+    }).catch((err) => {
+      if (!disposed) {
+        setEngineStatus('failed');
+        setEngineError(err instanceof Error ? err.message : 'Unable to initialize graphics.');
+        engine.dispose();
+      }
+    });
 
     const mp = new MultiplayerClient();
     mpRef.current = mp;
     const voice = new ProximityVoiceManager(mp);
     voiceRef.current = voice;
+    voice.setMasterVoiceVolume(settings.voiceVolume);
+    voice.setPushToTalk(settings.pushToTalk);
 
     const unsubMp = mp.onMessage((msg) => {
-      if (msg.type === 'room:joined' || msg.type === 'room:state') {
+      if (msg.type === 'ws:connected') {
+        if (mp.roomCode) setNetworkStatus('reconnecting');
+      } else if (msg.type === 'ws:closed' && mp.roomCode) {
+        setNetworkStatus('reconnecting');
+        showToast('Connection interrupted. Rejoining your room…');
+      } else if (msg.type === 'room:kicked' || msg.type === 'ws:resume_failed') {
+        pendingRoom.current = false;
+        activeMatch.current = null;
+        mp.disconnect();
+        voice.resetRoom();
+        setMicMuted(true);
+        setVoiceNotice('Microphone off');
+        engine.returnToMenu();
+        setRoomState(null);
+        setPhase('menu');
+        setNetworkStatus('idle');
+        setLobbyError(String(msg.message || 'Room disconnected.'));
+      } else if (msg.type === 'room:joined' || msg.type === 'room:state') {
+        pendingRoom.current = false;
+        setNetworkStatus('online');
         const snap = msg.state as RoomSnapshot;
         setRoomState(snap);
         setLobbyError(null);
         if (snap.status === 'waiting' || snap.status === 'countdown') {
           setPhase('lobby');
         } else if (snap.status === 'in_progress') {
-          setPhase((prev) => {
-            if (prev !== 'playing' && prev !== 'paused') {
-              engine.startMultiplayer(mp, voice, snap);
-              return 'playing';
-            }
-            return prev;
-          });
+          const matchKey = snap.roomCode + ':' + snap.startedAtMs;
+          if (activeMatch.current !== matchKey) {
+            activeMatch.current = matchKey;
+            engine.startMultiplayer(mp, voice, snap);
+            setPhase('playing');
+          }
         }
         if (auth.currentUser && snap.hostId === mp.playerId) {
           void syncLobbyMetadata({
             roomCode: snap.roomCode,
-            hostName: profile.displayName,
+            hostName: profileRef.current.displayName,
             status: snap.status === 'victory' || snap.status === 'defeat' ? 'closed' : snap.status === 'in_progress' ? 'in_progress' : 'waiting',
             playerCount: snap.players.filter((p) => p.connected).length,
             maxPlayers: 8,
@@ -309,12 +346,15 @@ function GameShell() {
           });
         }
       } else if (msg.type === 'error' && typeof msg.message === 'string') {
+        pendingRoom.current = false;
+        setNetworkStatus(mp.roomCode ? 'online' : 'idle');
         setLobbyError(msg.message);
         showToast(msg.message);
       }
     });
 
     return () => {
+      disposed = true;
       unsubMp();
       voice.dispose();
       mp.disconnect();
@@ -323,9 +363,17 @@ function GameShell() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    engineRef.current?.setInputBlocked(modal !== 'none' || networkStatus === 'reconnecting');
+  }, [modal, networkStatus]);
+  useEffect(() => {
+    engineRef.current?.updateAppearance(profile.appearance, faceDataUrl);
+  }, [profile.appearance, faceDataUrl]);
+
   // Keyboard shortcuts for UI panels (Esc, M, Tab)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || (e.target instanceof HTMLElement && e.target.matches('input, textarea, select'))) return;
       if (phase === 'playing' || phase === 'paused') {
         if (e.code === 'Escape') {
           if (modal !== 'none') {
@@ -392,44 +440,65 @@ function GameShell() {
   };
 
   const handlePlaySolo = () => {
+    if (engineStatus !== 'ready') return;
+    mpRef.current?.disconnect();
+    voiceRef.current?.resetRoom();
+    setMicMuted(true);
+    setVoiceNotice('Microphone off');
+    engineRef.current?.returnToMenu();
+    activeMatch.current = null;
+    pendingRoom.current = false;
+    setRoomState(null);
+    setNetworkStatus('idle');
     setModal('none');
     setEndResult(null);
     setPhase('playing');
-    engineRef.current?.startSolo('normal');
+    engineRef.current?.startSolo(soloDifficulty);
   };
 
   const handleCreateRoom = async () => {
+    if (engineStatus !== 'ready' || pendingRoom.current) return;
+    pendingRoom.current = true;
+    setNetworkStatus('connecting');
     setLobbyError(null);
     try {
       await mpRef.current?.createRoom(profile.displayName, profile.appearance, true);
     } catch {
+      pendingRoom.current = false;
+      setNetworkStatus('idle');
       setLobbyError('Unable to connect to multiplayer server.');
     }
   };
 
   const handleJoinRoom = async () => {
+    if (engineStatus !== 'ready' || pendingRoom.current) return;
     if (joinCode.trim().length < 4) {
       setLobbyError('Enter a valid room code.');
       return;
     }
+    pendingRoom.current = true;
+    setNetworkStatus('connecting');
     setLobbyError(null);
     setModal('none');
     try {
       await mpRef.current?.joinRoom(joinCode, profile.displayName, profile.appearance);
     } catch {
+      pendingRoom.current = false;
+      setNetworkStatus('idle');
       setLobbyError('Unable to connect to multiplayer server.');
     }
   };
 
   const handleToggleMic = async () => {
     const v = voiceRef.current;
-    if (!v) return;
+    if (!v || !mpRef.current?.roomCode) { showToast('Voice chat is available in multiplayer rooms.'); return; }
     if (micMuted) {
       const ok = await v.enableMicrophone();
       setVoiceNotice(v.statusMessage);
       if (ok) {
         v.setMuted(false);
         setMicMuted(false);
+        for (const peer of roomState?.players || []) if (peer.connected && peer.id !== mpRef.current?.playerId) void v.connectToPeer(peer.id);
       }
     } else {
       v.setMuted(true);
@@ -440,12 +509,24 @@ function GameShell() {
 
   const handleLeaveLobby = () => {
     mpRef.current?.disconnect();
+    voiceRef.current?.resetRoom();
+    setMicMuted(true);
+    setVoiceNotice('Microphone off');
+    pendingRoom.current = false;
+    activeMatch.current = null;
+    setNetworkStatus('idle');
     setRoomState(null);
     setPhase('menu');
   };
 
   const handleReturnMenu = () => {
     mpRef.current?.disconnect();
+    voiceRef.current?.resetRoom();
+    setMicMuted(true);
+    setVoiceNotice('Microphone off');
+    pendingRoom.current = false;
+    activeMatch.current = null;
+    setNetworkStatus('idle');
     setRoomState(null);
     setModal('none');
     setEndResult(null);
@@ -600,7 +681,7 @@ function GameShell() {
 
       {/* CINEMATIC MAIN MENU */}
       {phase === 'menu' && (
-        <div className="fixed inset-0 z-20 flex flex-col justify-between p-6 sm:p-10 lg:p-14 pointer-events-none">
+        <div className="fixed inset-0 z-20 flex flex-col justify-between gap-5 overflow-y-auto p-5 sm:p-10 lg:p-14 pointer-events-auto">
           {/* Top bar */}
           <div className="flex items-center justify-between pointer-events-auto">
             <div className="text-xs tracking-[0.22em] text-stone-400">
@@ -637,22 +718,31 @@ function GameShell() {
               Power failed at midnight. The doors are sealed, the storm is breaking over the courtyard, and The Warden hunts by sound and light.
             </p>
 
-            <nav className="mt-8 flex flex-col items-start gap-2.5">
+            <nav className="mt-5 sm:mt-6 flex flex-col items-start gap-2">
+              <label className="w-64 flex items-center justify-between gap-3 bg-black/50 border border-white/15 px-4 py-2 text-xs text-stone-300">
+                Solo difficulty
+                <select aria-label="Solo difficulty" value={soloDifficulty} onChange={(e) => setSoloDifficulty(e.target.value as DifficultyLevel)} className="bg-[#111318] text-stone-100 py-1">
+                  <option value="normal">Normal</option><option value="hard">Hard</option><option value="nightmare">Nightmare</option>
+                </select>
+              </label>
               <button
+                disabled={engineStatus !== 'ready' || networkStatus === 'connecting'}
                 onClick={handlePlaySolo}
-                className="w-64 flex items-center justify-between px-5 py-3 bg-red-800 hover:bg-red-700 text-stone-50 text-sm font-medium tracking-wide transition-colors"
+                className="w-64 flex items-center justify-between px-5 py-3 disabled:opacity-40 disabled:cursor-not-allowed bg-red-800 hover:bg-red-700 text-stone-50 text-sm font-medium tracking-wide transition-colors"
               >
-                <span>Play Solo</span>
+                <span>{engineStatus === 'loading' ? 'Loading campus…' : 'Play Solo'}</span>
                 <Play className="w-4 h-4" />
               </button>
               <button
+                disabled={engineStatus !== 'ready' || networkStatus === 'connecting'}
                 onClick={() => void handleCreateRoom()}
-                className="w-64 flex items-center justify-between px-5 py-2.5 bg-black/55 hover:bg-white/10 border border-white/20 text-stone-100 text-sm transition-colors"
+                className="w-64 flex items-center justify-between px-5 py-2.5 disabled:opacity-40 disabled:cursor-not-allowed bg-black/55 hover:bg-white/10 border border-white/20 text-stone-100 text-sm transition-colors"
               >
-                <span>Create Multiplayer Room</span>
+                <span>{networkStatus === 'connecting' ? 'Connecting…' : 'Create Multiplayer Room'}</span>
                 <Users className="w-4 h-4 text-stone-400" />
               </button>
               <button
+                disabled={engineStatus !== 'ready' || networkStatus === 'connecting'}
                 onClick={() => setModal('join')}
                 className="w-64 text-left px-5 py-2 text-sm text-stone-300 hover:text-white transition-colors"
               >
@@ -679,6 +769,7 @@ function GameShell() {
                 </button>
               </div>
             </nav>
+            {engineStatus === 'failed' && <div className="mt-3 text-xs text-red-300 max-w-sm" role="alert">Graphics initialization failed: {engineError} <button className="underline" onClick={() => location.reload()}>Retry</button></div>}
             {lobbyError && <p className="mt-3 text-xs text-red-400">{lobbyError}</p>}
           </div>
 
@@ -818,8 +909,9 @@ function GameShell() {
                 )}
                 {isRoomHost && (
                   <button
+                    disabled={roomState.status !== 'waiting' || roomState.players.filter((p) => p.connected).length < 2 || roomState.players.some((p) => p.connected && !p.ready)}
                     onClick={() => mpRef.current?.startMatch()}
-                    className="px-5 py-2 text-sm font-medium bg-red-700 hover:bg-red-600 text-white"
+                    className="px-5 py-2 text-sm font-medium bg-red-700 hover:bg-red-600 text-white disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     Start Cooperative Match
                   </button>
@@ -849,6 +941,7 @@ function GameShell() {
           <div className="fixed top-4 left-4 z-20 pointer-events-none max-w-[260px] space-y-2">
             <div className="bg-black/50 backdrop-blur-sm border border-white/10 px-3 py-2">
               <div className="text-xs text-stone-200 font-medium">{hud.currentZone}</div>
+              {hud.objectives.length > 0 && <div className="sm:hidden text-[10px] text-amber-200 max-w-[160px] truncate">{hud.objectives.find(o => !o.completed)?.label || 'Escape'}</div>}
               {hud.hiding && <div className="text-[11px] text-amber-300 mt-0.5">Hidden — stay quiet</div>}
             </div>
             <div className="hidden sm:block bg-black/45 backdrop-blur-sm border border-white/10 px-3 py-2 space-y-1">
@@ -912,7 +1005,7 @@ function GameShell() {
           </div>
 
           {/* Bottom-left Survival Vitals (color + explicit numeric value) */}
-          <div className="hidden lg:flex fixed bottom-5 left-5 z-20 bg-black/55 backdrop-blur-sm border border-white/10 px-4 py-3 gap-5 pointer-events-none">
+          <div className="desktop-vitals flex fixed bottom-5 left-5 z-20 bg-black/55 backdrop-blur-sm border border-white/10 px-4 py-3 gap-5 pointer-events-none">
             {[
               { label: 'Health', value: hud.health, color: 'bg-red-600' },
               { label: 'Stamina', value: hud.stamina, color: 'bg-amber-400' },
@@ -935,8 +1028,18 @@ function GameShell() {
             </div>
           </div>
 
+          <div className="touch-controls touch-vitals fixed bottom-[8rem] left-5 z-20 pointer-events-none w-32 space-y-1 bg-black/55 border border-white/10 px-2 py-2">
+            {[
+              ['HP', hud.health, 'bg-red-500'],
+              ['STA', hud.stamina, 'bg-amber-400'],
+              ['SAN', hud.sanity, 'bg-sky-400'],
+              ['BAT', hud.battery, 'bg-emerald-400'],
+            ].map(([label,value,color]) => <div key={label} className="flex items-center gap-1.5 text-[10px] text-stone-200"><span className="w-7">{label}</span><div className="flex-1 h-1 bg-white/15"><div className={String(color) + ' h-full'} style={{width: value + '%'}} /></div><span className="w-5 text-right">{value}</span></div>)}
+          </div>
+          {networkStatus === 'reconnecting' && <div role="status" className="fixed top-20 left-1/2 -translate-x-1/2 z-40 px-4 py-2 bg-black/90 border border-amber-500/60 text-amber-200 text-xs">Reconnecting to your room…</div>}
+          {hud.incapacitated && <div className="fixed top-1/3 left-1/2 -translate-x-1/2 z-20 px-4 py-2 bg-red-950/90 border border-red-500 text-red-100 text-sm pointer-events-none">Downed — wait for a teammate to revive you.</div>}
           {/* Dedicated Landscape Mobile Touch Controls */}
-          <MobileControls
+          {modal === 'none' && !hud.activeNote && !hud.circuitPuzzleOpen && networkStatus !== 'reconnecting' && <MobileControls
             onInput={(p) => engineRef.current?.setMobileInput(p)}
             onInteract={() => engineRef.current?.triggerInteract()}
             onFlashlight={() => engineRef.current?.toggleFlashlight()}
@@ -945,7 +1048,7 @@ function GameShell() {
             flashlightOn={hud.flashlightOn}
             micMuted={micMuted}
             crouching={hud.crouching}
-          />
+          />}
 
           {/* Readable Note Overlay */}
           {hud.activeNote && (
@@ -979,7 +1082,8 @@ function GameShell() {
       {phase === 'paused' && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
           <div className="w-full max-w-xs bg-[#111318] border border-white/10 p-6 space-y-3">
-            <h2 className="font-display text-2xl text-stone-100 mb-4">Paused</h2>
+            <h2 className="font-display text-2xl text-stone-100 mb-4">{roomState ? 'Match Menu' : 'Paused'}</h2>
+            {roomState && <p className="text-xs text-amber-300">Online matches continue while this menu is open.</p>}
             <button
               onClick={() => {
                 setPhase('playing');

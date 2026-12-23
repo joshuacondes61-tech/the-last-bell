@@ -17,6 +17,7 @@ import type {
   ObjectiveState,
   RoomSnapshot,
 } from './src/game/types.ts';
+import { atEmergencyExit, canRestorePower, canUnlockExit, isNearGroundInteraction } from './src/game/missionRules.ts';
 import { CAMPUS_DOORS, PATROL_WAYPOINTS, STATION_POSITIONS, WORLD_ITEMS } from './src/game/campusLayout.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -36,6 +37,7 @@ interface ServerLogEntry {
 interface InternalPlayer extends NetPlayerState {
   socket: WebSocket | null;
   lastHeartbeat: number;
+  resumeToken: string;
   lastPingSent: number;
   noiseLevel: number;
   collectedCards: Set<string>;
@@ -61,6 +63,7 @@ interface InternalRoom {
   monster: NetMonsterState;
   monsterWaypointIdx: number;
   monsterStateTimer: number;
+  monsterAttackCooldown: number;
   lastInvestigatePos: { x: number; z: number } | null;
   startedAtMs: number;
   elapsedSec: number;
@@ -278,6 +281,7 @@ function resetRoomForMatch(room: InternalRoom): void {
   };
   room.monsterWaypointIdx = 6;
   room.monsterStateTimer = 0;
+  room.monsterAttackCooldown = 0;
   room.lastInvestigatePos = null;
   room.startedAtMs = Date.now();
   room.elapsedSec = 0;
@@ -314,7 +318,14 @@ function stepMonsterAI(room: InternalRoom, dt: number): void {
   const activePlayers = Array.from(room.players.values()).filter(
     (p) => p.connected && !p.eliminated && !p.escaped,
   );
-  if (activePlayers.length === 0) return;
+  if (activePlayers.length === 0) {
+    if (Array.from(room.players.values()).some((p) => p.escaped)) {
+      room.status = 'victory';
+      broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+    }
+    return;
+  }
+  room.monsterAttackCooldown = Math.max(0, room.monsterAttackCooldown - dt);
 
   // Detect nearest visible/noisy player
   let bestChase: InternalPlayer | null = null;
@@ -323,12 +334,12 @@ function stepMonsterAI(room: InternalRoom, dt: number): void {
   let bestNoiseDist = Infinity;
 
   for (const p of activePlayers) {
-    if (p.incapacitated) continue;
+    if (p.incapacitated || Math.abs(p.y - room.monster.y) >= 2.2) continue;
     const dx = p.x - room.monster.x;
     const dz = p.z - room.monster.z;
     const dist = Math.hypot(dx, dz);
     const sightRange = (p.flashlightOn ? 16 : 9) * speedMul;
-    const heardRange = p.sprinting ? 20 : p.moving && !p.crouching ? 10 : 3.5;
+    const heardRange = p.sprinting ? 20 : p.moving ? (p.crouching ? 3.5 : 10) : 0;
 
     if (!p.hiding && dist < sightRange && dist < bestChaseDist) {
       bestChase = p;
@@ -354,7 +365,8 @@ function stepMonsterAI(room: InternalRoom, dt: number): void {
     room.monsterStateTimer = 4.0;
 
     // Catch check
-    if (bestChaseDist < 1.35 && Math.abs(bestChase.y - room.monster.y) < 1.8) {
+    if (room.monsterAttackCooldown <= 0 && bestChaseDist < 1.35 && Math.abs(bestChase.y - room.monster.y) < 1.8) {
+      room.monsterAttackCooldown = 2.6;
       bestChase.health = Math.max(0, bestChase.health - 34);
       if (bestChase.health <= 0) {
         bestChase.incapacitated = true;
@@ -439,6 +451,12 @@ setInterval(() => {
     }
 
     if (room.status === 'countdown') {
+      if (connectedCount < 2 || Array.from(room.players.values()).some((p) => p.connected && !p.ready)) {
+        room.status = 'waiting';
+        room.countdownSec = 0;
+        broadcast(room, { type: 'room:state', state: serializeRoom(room) });
+        continue;
+      }
       room.tickCounter++;
       if (room.tickCounter % 10 === 0) {
         room.countdownSec = Math.max(0, room.countdownSec - 1);
@@ -644,6 +662,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
       const type = String(msg.type || '');
       if (type === 'pong') {
         const meta = socketMeta.get(ws);
@@ -658,6 +677,10 @@ async function startServer(): Promise<void> {
       }
 
       if (type === 'room:create' || type === 'room:join') {
+        if (socketMeta.has(ws)) {
+          sendTo(ws, { type: 'error', message: 'You already joined a room on this connection.' });
+          return;
+        }
         if (maintenanceMode) {
           sendTo(ws, { type: 'error', message: 'Server is currently in maintenance mode.' });
           return;
@@ -694,6 +717,7 @@ async function startServer(): Promise<void> {
             },
             monsterWaypointIdx: 6,
             monsterStateTimer: 0,
+            monsterAttackCooldown: 0,
             lastInvestigatePos: null,
             startedAtMs: 0,
             elapsedSec: 0,
@@ -715,14 +739,19 @@ async function startServer(): Promise<void> {
             sendTo(ws, { type: 'error', message: 'This room is full (max 8 players).' });
             return;
           }
-          if (!existingPlayer && room.status === 'in_progress') {
-            sendTo(ws, { type: 'error', message: 'This match is already in progress.' });
+          if (!existingPlayer && room.status !== 'waiting') {
+            sendTo(ws, { type: 'error', message: 'This room is no longer accepting new players.' });
             return;
           }
         }
 
         const existing = room.players.get(playerId);
         if (existing) {
+          if (msg.resumeToken !== existing.resumeToken) {
+            sendTo(ws, { type: 'error', message: 'Unable to restore this player session.' });
+            return;
+          }
+          existing.socket?.close(4001, 'Session restored elsewhere');
           existing.socket = ws;
           existing.connected = true;
           existing.name = name;
@@ -755,6 +784,7 @@ async function startServer(): Promise<void> {
             connected: true,
             socket: ws,
             lastHeartbeat: Date.now(),
+            resumeToken: crypto.randomBytes(24).toString('hex'),
             lastPingSent: 0,
             noiseLevel: 0,
             collectedCards: new Set(),
@@ -765,7 +795,7 @@ async function startServer(): Promise<void> {
 
         room.lastActiveMs = Date.now();
         socketMeta.set(ws, { roomCode: room.roomCode, playerId });
-        sendTo(ws, { type: 'room:joined', playerId, state: serializeRoom(room) });
+        sendTo(ws, { type: 'room:joined', playerId, resumeToken: room.players.get(playerId)?.resumeToken, state: serializeRoom(room) });
         broadcast(room, { type: 'room:state', state: serializeRoom(room) }, playerId);
         return;
       }
@@ -775,11 +805,11 @@ async function startServer(): Promise<void> {
       const room = rooms.get(meta.roomCode);
       if (!room) return;
       const player = room.players.get(meta.playerId);
-      if (!player) return;
+      if (!player || player.socket !== ws) return;
       room.lastActiveMs = Date.now();
       player.lastHeartbeat = Date.now();
 
-      if (type === 'room:ready') {
+      if (type === 'room:ready' && room.status === 'waiting') {
         player.ready = Boolean(msg.ready);
         broadcast(room, { type: 'room:state', state: serializeRoom(room) });
         return;
@@ -791,7 +821,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (type === 'room:config' && room.hostId === player.id) {
+      if (type === 'room:config' && room.hostId === player.id && room.status === 'waiting') {
         if (msg.difficulty === 'normal' || msg.difficulty === 'hard' || msg.difficulty === 'nightmare') {
           room.difficulty = msg.difficulty;
         }
@@ -808,19 +838,24 @@ async function startServer(): Promise<void> {
           sendTo(ws, { type: 'error', message: 'Cooperative rooms require at least 2 connected players. Use Play Solo for offline practice.' });
           return;
         }
+        if (!connected.every((p) => p.ready)) {
+          sendTo(ws, { type: 'error', message: 'Wait until every teammate is ready.' });
+          return;
+        }
+        room.tickCounter = 0;
         room.status = 'countdown';
         room.countdownSec = 4;
         broadcast(room, { type: 'room:state', state: serializeRoom(room) });
         return;
       }
 
-      if (type === 'room:kick' && room.hostId === player.id) {
+      if (type === 'room:kick' && room.hostId === player.id && room.status === 'waiting') {
         const targetId = String(msg.targetId || '');
         if (targetId && targetId !== player.id) {
           const target = room.players.get(targetId);
           if (target) {
-            sendTo(target.socket, { type: 'error', message: 'Removed from room by host.' });
-            target.socket?.close();
+            sendTo(target.socket, { type: 'room:kicked', message: 'Removed from room by host.' });
+            target.socket?.close(4003, 'Removed by host');
             room.players.delete(targetId);
             broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           }
@@ -828,7 +863,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (type === 'player:move' && room.status === 'in_progress' && !player.eliminated && !player.escaped) {
+      if (type === 'player:move' && room.status === 'in_progress' && !player.eliminated && !player.escaped && !player.incapacitated) {
         const x = Number(msg.x);
         const y = Number(msg.y);
         const z = Number(msg.z);
@@ -849,13 +884,14 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (type === 'player:action' && room.status === 'in_progress') {
+      if (type === 'player:action' && room.status === 'in_progress' && !player.incapacitated && !player.eliminated && !player.escaped) {
         const action = String(msg.action || '');
         if (action === 'collect_item') {
           const itemId = String(msg.itemId || '');
           const def = WORLD_ITEMS.find((i) => i.id === itemId);
-          if (def && !room.collectedItemIds.has(itemId)) {
+          if (def && isNearGroundInteraction(player, def, 3.4) && !room.collectedItemIds.has(itemId) && (itemId !== 'item_exit_key' || room.securityUnlocked)) {
             room.collectedItemIds.add(itemId);
+            if (def.type === 'medkit') player.health = Math.min(100, player.health + 50);
             broadcast(room, { type: 'room:state', state: serializeRoom(room) });
             broadcast(room, { type: 'event', message: `${player.name} found ${def.name}.` });
           }
@@ -863,9 +899,9 @@ async function startServer(): Promise<void> {
           const doorId = String(msg.doorId || '');
           const door = room.doors.get(doorId);
           const def = CAMPUS_DOORS.find((d) => d.id === doorId);
-          if (door && def) {
+          if (door && def && isNearGroundInteraction(player, def, 3.6)) {
             if (door.locked) {
-              if (def.isExit && room.powerRestored && room.collectedItemIds.has('item_exit_key')) {
+              if (def.isExit && canUnlockExit(room.collectedItemIds, room.powerRestored, room.switchesOn)) {
                 door.locked = false;
                 door.open = true;
                 room.exitUnlocked = true;
@@ -881,14 +917,12 @@ async function startServer(): Promise<void> {
             }
             broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           }
-        } else if (action === 'solve_circuit') {
+        } else if (action === 'solve_circuit' && isNearGroundInteraction(player, STATION_POSITIONS.circuitPanel, 3.4)) {
           room.circuitSolved = true;
           broadcast(room, { type: 'event', message: `${player.name} balanced the Electrical Lab circuit!` });
           broadcast(room, { type: 'room:state', state: serializeRoom(room) });
         } else if (action === 'restore_generator') {
-          const hasFuses =
-            room.collectedItemIds.has('item_fuse_1') && room.collectedItemIds.has('item_fuse_2');
-          if (hasFuses && room.circuitSolved) {
+          if (canRestorePower(room.collectedItemIds, room.circuitSolved) && isNearGroundInteraction(player, STATION_POSITIONS.generator, 3.8)) {
             room.powerRestored = true;
             const secDoor = room.doors.get('door_security');
             if (secDoor) secDoor.locked = false;
@@ -898,7 +932,7 @@ async function startServer(): Promise<void> {
           }
         } else if (action === 'toggle_switch') {
           const switchId = String(msg.switchId || '');
-          if (switchId === 'breakerNorth' || switchId === 'breakerEast') {
+          if ((switchId === 'breakerNorth' || switchId === 'breakerEast') && isNearGroundInteraction(player, STATION_POSITIONS[switchId], 3.2)) {
             room.switchesOn.add(switchId);
             broadcast(room, { type: 'event', message: `${player.name} engaged a wing breaker switch.` });
             broadcast(room, { type: 'room:state', state: serializeRoom(room) });
@@ -906,14 +940,14 @@ async function startServer(): Promise<void> {
         } else if (action === 'revive') {
           const targetId = String(msg.targetId || '');
           const target = room.players.get(targetId);
-          if (target && target.incapacitated && !target.eliminated) {
+          if (target && target.connected && target.incapacitated && !target.eliminated && Math.hypot(player.x - target.x, player.y - target.y, player.z - target.z) < 3.5) {
             target.incapacitated = false;
             target.health = 50;
             broadcast(room, { type: 'event', message: `${player.name} revived ${target.name}!` });
             broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           }
         } else if (action === 'escape') {
-          if (room.exitUnlocked && player.z > 23.0) {
+          if (room.exitUnlocked && atEmergencyExit(player)) {
             player.escaped = true;
             broadcast(room, { type: 'event', message: `${player.name} escaped the campus!` });
             const remaining = Array.from(room.players.values()).filter(
@@ -925,6 +959,7 @@ async function startServer(): Promise<void> {
             broadcast(room, { type: 'room:state', state: serializeRoom(room) });
           }
         }
+        sendTo(ws, { type: 'room:state', state: serializeRoom(room) });
         return;
       }
 
@@ -953,10 +988,12 @@ async function startServer(): Promise<void> {
       const room = rooms.get(meta.roomCode);
       if (!room) return;
       const player = room.players.get(meta.playerId);
-      if (player) {
+      if (player && player.socket === ws) {
         player.connected = false;
         player.socket = null;
-        if (room.status === 'waiting') {
+        if (room.status === 'waiting' || room.status === 'countdown') {
+          room.status = 'waiting';
+          room.countdownSec = 0;
           room.players.delete(meta.playerId);
           if (room.hostId === meta.playerId) {
             const nextHost = Array.from(room.players.values())[0];
@@ -967,6 +1004,7 @@ async function startServer(): Promise<void> {
             }
           }
         }
+        room.lastActiveMs = Date.now();
         broadcast(room, { type: 'room:state', state: serializeRoom(room) });
       }
     });

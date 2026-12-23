@@ -7,6 +7,10 @@ export class MultiplayerClient {
   private listeners = new Set<ServerMessageHandler>();
   private reconnectTimer: number | null = null;
   private manualClose = false;
+  private connecting: Promise<void> | null = null;
+  private resumeToken: string | null = null;
+  private identity: { name: string; appearance: CharacterAppearance } | null = null;
+  private rejoinAttempts = 0;
   public connected = false;
   public playerId: string;
   public roomCode: string | null = null;
@@ -34,14 +38,23 @@ export class MultiplayerClient {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return Promise.resolve();
     }
+    if (this.connecting) return this.connecting;
     this.manualClose = false;
-    return new Promise((resolve, reject) => {
+    const attempt = new Promise<void>((resolve, reject) => {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${protocol}//${window.location.host}/ws`;
       const socket = new WebSocket(url);
       this.ws = socket;
 
+      const timeout = window.setTimeout(() => {
+        if (socket.readyState !== WebSocket.OPEN) {
+          socket.close();
+          reject(new Error('Multiplayer connection timed out'));
+        }
+      }, 10000);
       const onOpen = () => {
+        clearTimeout(timeout);
+        if (this.ws !== socket) { socket.close(); reject(new Error('Connection cancelled')); return; }
         this.connected = true;
         this.emit({ type: 'ws:connected' });
         resolve();
@@ -51,6 +64,8 @@ export class MultiplayerClient {
       socket.addEventListener(
         'error',
         () => {
+          clearTimeout(timeout);
+          if (this.ws !== socket) return;
           this.connected = false;
           this.emit({ type: 'ws:error', message: 'Unable to reach multiplayer server.' });
           reject(new Error('WebSocket connection failed'));
@@ -59,11 +74,28 @@ export class MultiplayerClient {
       );
 
       socket.addEventListener('message', (evt) => {
+        if (this.ws !== socket) return;
         try {
           const msg = JSON.parse(String(evt.data)) as Record<string, unknown>;
           if (msg.type === 'ping') {
             this.send({ type: 'pong', ts: msg.ts });
             return;
+          }
+          if (msg.type === 'room:kicked') {
+            this.roomCode = null;
+            this.resumeToken = null;
+            this.manualClose = true;
+          }
+          if (msg.type === 'error' && this.rejoinAttempts > 0) {
+            this.roomCode = null;
+            this.resumeToken = null;
+            this.manualClose = true;
+            this.rejoinAttempts = 0;
+            this.emit({ type: 'ws:resume_failed', message: msg.message });
+          }
+          if (msg.type === 'room:joined') {
+            this.resumeToken = typeof msg.resumeToken === 'string' ? msg.resumeToken : null;
+            this.rejoinAttempts = 0;
           }
           if (msg.type === 'room:joined' || msg.type === 'room:state') {
             const state = msg.state as RoomSnapshot | undefined;
@@ -79,16 +111,50 @@ export class MultiplayerClient {
         }
       });
 
-      socket.addEventListener('close', () => {
+      socket.addEventListener('close', (event) => {
+        clearTimeout(timeout);
+        reject(new Error('Multiplayer connection closed'));
+        if (this.ws !== socket) return;
+        this.ws = null;
         this.connected = false;
         this.emit({ type: 'ws:closed' });
-        if (!this.manualClose && this.roomCode) {
-          this.reconnectTimer = window.setTimeout(() => {
-            this.connect().catch(() => {});
-          }, 2200);
+        if (event.code === 4003 || event.code === 4001) {
+          this.roomCode = null;
+          this.resumeToken = null;
+          this.manualClose = true;
+          this.emit({ type: 'ws:resume_failed', message: 'Room session ended.' });
+          return;
         }
+        if (!this.manualClose && this.roomCode) this.scheduleResume();
       });
     });
+    this.connecting = attempt;
+    void attempt.finally(() => {
+      if (this.connecting === attempt) this.connecting = null;
+    }).catch(() => {});
+    return attempt;
+  }
+
+  private scheduleResume(): void {
+    if (this.reconnectTimer !== null || this.manualClose) return;
+    if (this.rejoinAttempts >= 4) {
+      this.roomCode = null;
+      this.resumeToken = null;
+      this.emit({ type: 'ws:resume_failed', message: 'Connection lost. Please join the room again.' });
+      return;
+    }
+    this.rejoinAttempts++;
+    this.reconnectTimer = window.setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (this.manualClose || !this.roomCode || !this.identity) return;
+      try {
+        await this.connect();
+        this.send({ type: 'room:join', roomCode: this.roomCode, playerId: this.playerId,
+          ...this.identity, resumeToken: this.resumeToken });
+      } catch {
+        this.scheduleResume();
+      }
+    }, Math.min(8000, 1200 * 2 ** (this.rejoinAttempts - 1)));
   }
 
   public send(payload: Record<string, unknown>): void {
@@ -98,11 +164,15 @@ export class MultiplayerClient {
   }
 
   public async createRoom(name: string, appearance: CharacterAppearance, isPrivate = true): Promise<void> {
+    this.identity = { name, appearance };
+    this.rejoinAttempts = 0;
     await this.connect();
     this.send({ type: 'room:create', playerId: this.playerId, name, appearance, isPrivate });
   }
 
   public async joinRoom(roomCode: string, name: string, appearance: CharacterAppearance): Promise<void> {
+    this.identity = { name, appearance };
+    this.rejoinAttempts = 0;
     await this.connect();
     this.send({
       type: 'room:join',
@@ -134,6 +204,7 @@ export class MultiplayerClient {
   }
 
   public sendAppearance(appearance: CharacterAppearance): void {
+    if (this.identity) this.identity.appearance = appearance;
     this.send({ type: 'room:appearance', appearance });
   }
 
@@ -164,12 +235,17 @@ export class MultiplayerClient {
   public disconnect(): void {
     this.manualClose = true;
     this.roomCode = null;
+    this.resumeToken = null;
+    this.identity = null;
+    this.rejoinAttempts = 0;
+    this.connecting = null;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.ws?.close();
+    const socket = this.ws;
     this.ws = null;
+    socket?.close();
     this.connected = false;
   }
 }
