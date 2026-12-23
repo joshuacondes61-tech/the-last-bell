@@ -246,9 +246,9 @@ function GameShell() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 4200);
+    const t = window.setTimeout(() => setToast(null), phase === 'playing' ? 1800 : 4200);
     return () => clearTimeout(t);
-  }, [toast]);
+  }, [toast, phase]);
 
   // Boot Firebase auth listener & connectivity check
   useEffect(() => {
@@ -289,6 +289,9 @@ function GameShell() {
       onEventToast: (msg) => showToast(msg),
       onJumpscare: (intensity) => setJumpscare({ id: Date.now(), intensity }),
       onGameEnd: (outcome, stats) => {
+        setModal('none');
+        setHud(INITIAL_HUD);
+        setToast(null);
         setEndResult({ outcome, ...stats });
         setPhase(outcome);
         if (document.pointerLockElement === canvasRef.current) {
@@ -344,6 +347,8 @@ function GameShell() {
         setMicMuted(true);
         setVoiceNotice('Microphone off');
         engine.returnToMenu();
+        setHud(INITIAL_HUD);
+        setModal('none');
         setRoomState(null);
         setPhase('menu');
         setNetworkStatus('idle');
@@ -360,6 +365,8 @@ function GameShell() {
           const matchKey = snap.roomCode + ':' + snap.startedAtMs;
           if (activeMatch.current !== matchKey) {
             activeMatch.current = matchKey;
+            setHud(INITIAL_HUD);
+            setModal('none');
             engine.startMultiplayer(mp, voice, snap);
             setPhase('playing');
           }
@@ -402,7 +409,7 @@ function GameShell() {
   // Keyboard shortcuts for UI panels (Esc, M, Tab)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.repeat || (e.target instanceof HTMLElement && e.target.matches('input, textarea, select'))) return;
+      if (e.repeat || (e.code !== 'Escape' && e.target instanceof HTMLElement && e.target.matches('input, textarea, select'))) return;
       if (phase === 'playing' || phase === 'paused') {
         if (e.code === 'Escape') {
           if (modal !== 'none') {
@@ -416,7 +423,7 @@ function GameShell() {
             setPhase(next);
             engineRef.current?.setPaused(next === 'paused');
           }
-        } else if (engineRef.current?.isSurveillanceActive()) {
+        } else if (engineRef.current?.isSurveillanceActive() || hud.activeNote || hud.circuitPuzzleOpen) {
           return;
         } else if (e.code === 'KeyM' && phase === 'playing') {
           setModal((prev) => (prev === 'map' ? 'none' : 'map'));
@@ -485,6 +492,7 @@ function GameShell() {
     setNetworkStatus('idle');
     setModal('none');
     setEndResult(null);
+    setHud(INITIAL_HUD);
     setPhase('playing');
     engineRef.current?.startSolo(soloDifficulty);
   };
@@ -563,6 +571,7 @@ function GameShell() {
     setRoomState(null);
     setModal('none');
     setEndResult(null);
+    setHud(INITIAL_HUD);
     setPhase('menu');
     engineRef.current?.returnToMenu();
   };
@@ -585,7 +594,7 @@ function GameShell() {
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#07080a] text-[#ece9e4]">
       {/* Live 3D Campus Viewport (always mounted behind menus and during play) */}
-      <canvas ref={canvasRef} tabIndex={-1} className="w-full h-full block outline-none" />
+      <canvas ref={canvasRef} tabIndex={-1} className="w-full h-full block outline-none touch-none" />
 
       {/* Subtle atmospheric vignette & low-sanity creeping shadows */}
       <div
@@ -706,8 +715,8 @@ function GameShell() {
       )}
 
       {/* Event Toast */}
-      {toast && !hud.surveillance && (
-        <div role="status" className="pointer-events-none fixed top-14 left-1/2 -translate-x-1/2 z-50 px-2.5 py-1.5 bg-[#111318]/85 border border-white/15 text-[11px] sm:text-xs text-stone-100 max-w-[65vw] text-center line-clamp-2">
+      {toast && !hud.surveillance && !hud.activeNote && !hud.circuitPuzzleOpen && (
+        <div role="status" className="game-toast pointer-events-none fixed top-14 left-1/2 -translate-x-1/2 z-50 px-2.5 py-1.5 bg-[#111318]/85 border border-white/15 text-[11px] sm:text-xs text-stone-100 max-w-[65vw] text-center line-clamp-2">
           {toast}
         </div>
       )}
@@ -820,7 +829,7 @@ function GameShell() {
       {/* MULTIPLAYER LOBBY */}
       {phase === 'lobby' && roomState && (
         <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="w-full max-w-2xl bg-[#111318] border border-white/10 shadow-2xl p-6 space-y-5">
+          <div className="w-full max-h-[calc(100dvh-2rem)] overflow-y-auto touch-pan-y max-w-2xl bg-[#111318] border border-white/10 shadow-2xl p-6 space-y-5">
             <div className="flex items-start justify-between border-b border-white/10 pb-4">
               <div>
                 <p className="text-xs text-stone-400">Cooperative Escape Room · 2–8 Players</p>
@@ -959,29 +968,29 @@ function GameShell() {
       {/* IN-GAME HUD */}
       {phase === 'playing' && (
         <>
-          {!hud.surveillance && <>
+          {!hud.surveillance && !hud.activeNote && !hud.circuitPuzzleOpen && modal === 'none' && <>
           {/* Center crosshair dot */}
           <div className="pointer-events-none fixed inset-0 flex items-center justify-center z-10">
             <div className="w-1.5 h-1.5 rounded-full bg-white/70" />
           </div>
 
           {/* Interaction Prompt */}
-          {hud.interactionPrompt && (
+          {hud.interactionPrompt && !hud.lift?.aboard && (
             <div className="pointer-events-none player-interaction fixed bottom-28 sm:bottom-24 left-1/2 -translate-x-1/2 z-20 px-2.5 py-1.5 bg-black/65 border border-white/20 text-[11px] text-stone-100 rounded max-w-[75vw] text-center">
-              {hud.interactionPrompt}
+              <span className="desktop-vitals">{hud.interactionPrompt}</span><span className="touch-controls">{hud.interactionPrompt.replace(/^\[E\] /,'')}</span>
             </div>
           )}
 
           {hud.lift?.aboard && !hud.surveillance && (
-            <div className="fixed z-40 top-24 left-1/2 -translate-x-1/2 bg-[#10171c]/95 border border-teal-400/35 px-3 py-2 text-center shadow-xl">
+            <div className="lift-panel fixed z-40 top-24 left-1/2 -translate-x-1/2 bg-[#10171c]/95 border border-teal-400/35 px-3 py-2 text-center shadow-xl">
               <div className="text-[10px] uppercase tracking-widest text-teal-300">Service lift · {hud.lift.phase==='idle'?'Select floor':hud.lift.phase+' to '+FLOORS[hud.lift.target].label}</div>
               <div className="flex gap-2 mt-2">{FLOORS.map(f=><button key={f.index} onClick={()=>engineRef.current?.selectElevatorFloor(f.index)} disabled={hud.lift?.phase!=='idle'||hud.lift?.floor===f.index} className={'min-w-10 h-10 border text-sm font-bold '+(hud.lift?.floor===f.index?'border-teal-300 bg-teal-700 text-white':'border-white/25 bg-black/60 text-white disabled:opacity-40')} title={f.name}>{f.label}</button>)}</div>
-              <div className="hidden sm:block text-[10px] text-stone-400 mt-1">Keyboard 1–4</div>
+              <div className="desktop-vitals hidden sm:block text-[10px] text-stone-400 mt-1">Keyboard 1–4</div>
             </div>
           )}
           {!hud.surveillance&&!hud.lift?.aboard&&<div className="player-tools fixed z-40 top-[4.5rem] right-4 flex flex-wrap justify-end gap-1.5 max-w-[52vw]">
-            {hud.inventory.some(i=>i.type==='drone')&&<button className="px-2.5 py-2 bg-black/75 border border-teal-400/40 text-teal-200 text-xs" onClick={()=>engineRef.current?.toggleDrone()}>Drone {hud.droneBattery}% · R</button>}
-            {hud.inventory.some(i=>i.type==='scanner')&&<button className="px-2.5 py-2 bg-black/75 border border-teal-400/40 text-teal-200 text-xs" disabled={Boolean(hud.scanSeconds)} onClick={()=>engineRef.current?.scanMotion()}>Scan {hud.scanSeconds?hud.scanSeconds+'s':'· G'}</button>}
+            {hud.inventory.some(i=>i.type==='drone')&&<button className="px-2.5 py-2 bg-black/75 border border-teal-400/40 text-teal-200 text-xs" onClick={()=>engineRef.current?.toggleDrone()}>Drone {hud.droneBattery}%<span className="desktop-vitals"> · R</span></button>}
+            {hud.inventory.some(i=>i.type==='scanner')&&<button className="px-2.5 py-2 bg-black/75 border border-teal-400/40 text-teal-200 text-xs" disabled={Boolean(hud.scanSeconds)} onClick={()=>engineRef.current?.scanMotion()}>Scan {hud.scanSeconds?hud.scanSeconds+'s':<span className="desktop-vitals">· G</span>}</button>}
           </div>}
           {/* Compact objectives, expanded only on request. */}
           <div className="player-objectives fixed top-3 left-3 z-20 max-w-[43vw] sm:max-w-[230px]">
@@ -1001,7 +1010,7 @@ function GameShell() {
             </div>
             {hud.objectives.length>0&&<details className="mt-1 bg-black/50 border border-white/10 rounded text-[11px] text-stone-200">
               <summary className="cursor-pointer px-2 py-1.5 select-none">{hud.objectives.filter(o=>o.completed).length}/{hud.objectives.length} objectives</summary>
-              <div className="max-h-[24vh] overflow-auto px-2 pb-2 space-y-1">
+              <div className="max-h-[24dvh] overflow-auto touch-pan-y px-2 pb-2 space-y-1">
                 {hud.objectives.map(o=><div key={o.id} className={`flex items-center justify-between gap-2 ${o.completed?'text-emerald-400 line-through':'text-stone-300'}`}><span>{o.label}</span>{o.target&&<span className="shrink-0">{o.progress}/{o.target}</span>}</div>)}
               </div>
             </details>}
@@ -1079,8 +1088,7 @@ function GameShell() {
             onInput={(p) => engineRef.current?.setMobileInput(p)}
             onInteract={() => engineRef.current?.triggerInteract()}
             onFlashlight={() => engineRef.current?.toggleFlashlight()}
-            onToggleInventory={() => setModal((prev) => (prev === 'inventory' ? 'none' : 'inventory'))}
-            onToggleMic={() => void handleToggleMic()}
+            onToggleMic={roomState ? () => void handleToggleMic() : undefined}
             flashlightOn={hud.flashlightOn}
             micMuted={micMuted}
             crouching={hud.crouching}
@@ -1105,7 +1113,7 @@ function GameShell() {
           {/* Readable Note Overlay */}
           {hud.activeNote && (
             <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4">
-              <div className="w-full max-w-md bg-[#ebe3d0] text-stone-900 p-6 shadow-2xl space-y-4">
+              <div className="w-full max-h-[calc(100dvh-2rem)] overflow-y-auto touch-pan-y max-w-md bg-[#ebe3d0] text-stone-900 p-6 shadow-2xl space-y-4">
                 <h3 className="font-display text-xl font-bold">{hud.activeNote.title}</h3>
                 <p className="text-sm leading-relaxed whitespace-pre-line">{hud.activeNote.body}</p>
                 <div className="flex justify-end">
@@ -1133,7 +1141,7 @@ function GameShell() {
       {/* PAUSE MENU */}
       {phase === 'paused' && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="w-full max-w-xs bg-[#111318] border border-white/10 p-6 space-y-3">
+          <div className="w-full max-h-[calc(100dvh-2rem)] overflow-y-auto touch-pan-y max-w-xs bg-[#111318] border border-white/10 p-6 space-y-3">
             <h2 className="font-display text-2xl text-stone-100 mb-4">{roomState ? 'Match Menu' : 'Paused'}</h2>
             {roomState && <p className="text-xs text-amber-300">Online matches continue while this menu is open.</p>}
             <button
@@ -1170,7 +1178,7 @@ function GameShell() {
       {/* VICTORY / DEFEAT RESULTS */}
       {(phase === 'victory' || phase === 'defeat') && endResult && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/85 backdrop-blur-sm p-4">
-          <div className="w-full max-w-md bg-[#111318] border border-white/10 p-8 text-center space-y-5">
+          <div className="w-full max-h-[calc(100dvh-2rem)] overflow-y-auto touch-pan-y max-w-md bg-[#111318] border border-white/10 p-8 text-center space-y-5">
             <p className="text-xs tracking-[0.2em] text-stone-400 uppercase">
               {endResult.outcome === 'victory' ? 'Dawn Breaks Over Campus' : 'The Last Bell Claimed You'}
             </p>
@@ -1216,7 +1224,7 @@ function GameShell() {
       {/* JOIN ROOM MODAL */}
       {modal === 'join' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="w-full max-w-sm bg-[#111318] border border-white/10 p-6 space-y-4">
+          <div className="w-full max-h-[calc(100dvh-2rem)] overflow-y-auto touch-pan-y max-w-sm bg-[#111318] border border-white/10 p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="font-display text-xl text-stone-100">Join Room</h2>
               <button onClick={() => setModal('none')} className="text-stone-400 hover:text-white">
@@ -1246,7 +1254,7 @@ function GameShell() {
       {/* INVENTORY MODAL */}
       {modal === 'inventory' && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="w-full max-w-md bg-[#111318] border border-white/10 p-6 space-y-4">
+          <div className="w-full max-h-[calc(100dvh-2rem)] overflow-y-auto touch-pan-y max-w-md bg-[#111318] border border-white/10 p-6 space-y-4">
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
               <h2 className="font-display text-xl text-stone-100">Inventory</h2>
               <button onClick={() => setModal('none')} className="text-stone-400 hover:text-white">
@@ -1324,7 +1332,7 @@ function GameShell() {
 
       {modal === 'dev' && <DeveloperConsoleModal onClose={() => setModal('none')} />}
 
-      {phase !== 'playing' && <OfflineIndicator />}
+      {phase === 'menu' && modal === 'none' && <OfflineIndicator />}
     </div>
   );
 }

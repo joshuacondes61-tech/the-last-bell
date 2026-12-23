@@ -20,7 +20,7 @@ const holdProps=(change:(pressed:boolean)=>void)=>({
 export function DroneHud({telemetry,health,onInput,onRecall,onLight}:Props){
   const joystick=useRef<{id:number;x:number;y:number}|null>(null);
   const look=useRef<{id:number;x:number;y:number}|null>(null);
-  const [knob,setKnob]=useState({x:0,y:0});
+  const knob=useRef<HTMLSpanElement>(null);
   const [ascending,setAscending]=useState(false);
   const [descending,setDescending]=useState(false);
   const [boosting,setBoosting]=useState(false);
@@ -37,7 +37,7 @@ export function DroneHud({telemetry,health,onInput,onRecall,onLight}:Props){
   const endLook=(e:PointerEvent<HTMLDivElement>)=>{if(look.current?.id===e.pointerId)look.current=null;};
   const endStick=(e:PointerEvent<HTMLDivElement>)=>{
     if(joystick.current?.id!==e.pointerId)return;
-    joystick.current=null;setKnob({x:0,y:0});onInput({moveX:0,moveZ:0});
+    joystick.current=null;if(knob.current)knob.current.style.transform='none';onInput({moveX:0,moveZ:0});
   };
   const altitude=(direction:1|-1,pressed:boolean)=>{
     if(direction===1)setAscending(pressed);else setDescending(pressed);
@@ -49,7 +49,7 @@ export function DroneHud({telemetry,health,onInput,onRecall,onLight}:Props){
     <div className="absolute inset-0 pointer-events-auto touch-none cursor-grab active:cursor-grabbing"
       onPointerDown={startLook} onPointerMove={moveLook} onPointerUp={endLook} onPointerCancel={endLook} onLostPointerCapture={endLook}/>
     <div className="absolute inset-1 border border-teal-300/20 pointer-events-none rounded-sm"/>
-    <div className="absolute top-3 left-3 flex flex-col gap-1 max-w-[65vw] text-[11px] sm:text-xs text-white font-mono pointer-events-none">
+    <div className="absolute top-3 left-3 flex flex-col gap-1 max-w-[calc(100vw-165px)] text-[11px] sm:text-xs text-white font-mono pointer-events-none">
       <div className="flex items-center flex-wrap gap-x-2 gap-y-1 bg-black/55 rounded px-2 py-1.5">
         <span className="text-teal-300 font-semibold">● DRONE</span>
         <span className="flex items-center gap-1"><Battery className="w-3.5 h-3.5"/>{telemetry.droneBattery}%</span>
@@ -73,9 +73,9 @@ export function DroneHud({telemetry,health,onInput,onRecall,onLight}:Props){
     <div className="touch-controls absolute inset-0 pointer-events-none">
       <div className="drone-stick absolute left-5 bottom-5 w-28 h-28 rounded-full bg-black/35 border border-white/25 pointer-events-auto touch-none flex items-center justify-center select-none"
         onPointerDown={e=>{if(joystick.current)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);joystick.current={id:e.pointerId,x:e.clientX,y:e.clientY};}}
-        onPointerMove={e=>{const p=joystick.current;if(!p||p.id!==e.pointerId)return;const dx=e.clientX-p.x,dy=e.clientY-p.y,r=Math.max(25,e.currentTarget.clientWidth*0.32),len=Math.max(1,Math.hypot(dx,dy)/r);const x=dx/len,y=dy/len;setKnob({x,y});onInput({moveX:x/r,moveZ:-y/r});}}
+        onPointerMove={e=>{const p=joystick.current;if(!p||p.id!==e.pointerId)return;const dx=e.clientX-p.x,dy=e.clientY-p.y,r=Math.max(25,e.currentTarget.clientWidth*0.32),len=Math.max(1,Math.hypot(dx,dy)/r);const x=dx/len,y=dy/len;if(knob.current)knob.current.style.transform=`translate3d(${x}px,${y}px,0)`;onInput({moveX:x/r,moveZ:-y/r});}}
         onPointerUp={endStick} onPointerCancel={endStick} onLostPointerCapture={endStick} aria-label="Drone movement joystick">
-        <span className="block w-11 h-11 rounded-full border border-white/50 bg-white/25" style={{transform:`translate(${knob.x}px,${knob.y}px)`}}/>
+        <span className="block w-11 h-11 rounded-full border border-white/50 bg-white/25" ref={knob}/>
       </div>
       <div className="absolute right-5 bottom-5 flex items-end gap-2 pointer-events-auto">
         <button {...holdProps(pressed=>{setBoosting(pressed);onInput({sprint:pressed});})} aria-label="Boost drone" className={btn+' w-12 h-12 '+(boosting?'bg-teal-700':'')}><Zap size={19}/></button>
