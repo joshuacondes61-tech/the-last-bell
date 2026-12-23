@@ -14,6 +14,7 @@ import {
   PBRMaterial,
   PointLight,
   Scene,
+  ShadowGenerator,
   SpotLight,
   Texture,
   TransformNode,
@@ -27,13 +28,14 @@ import {
   ELEVATOR_CONFIG,
   HIDING_SPOTS,
   PATROL_WAYPOINTS,
-  STAIRCASE_CONFIG,
   STATION_POSITIONS,
-  UPPER_TERRACE_BOUNDS,
   WORLD_ITEMS,
   resolveFloorSurface,
   resolveZoneName,
 } from './campusLayout';
+import { BUILDING_BOUNDS, FLOORS, FLOOR_HEIGHT, LIFT, LIFT_CALL_X, LIFT_CALL_Z, SHAFT_BOUNDS, STAIR_BOUNDS, STAIR_FLIGHTS, STAIR_LANDINGS, STAIR_STEPS, STAIR_WIDTH, UPPER_ROOMS, advanceLift, closestFloor, inLiftCab, inLiftThreshold, initialLift, isFloorIndex, liftDoorPassable, nearLiftCall, requestLift, walkableHeight, wallRectangles, type FloorIndex, type LiftState, type WallOpening } from './buildingLayout';
+import { atEmergencyExit, canRestorePower, canUnlockExit, isNearGroundInteraction, isNearFloorInteraction } from './missionRules';
+import { CAMERA_FEEDS, CCTV_CONSOLE, DRONE_MAX_RANGE, DRONE_SECONDS } from './surveillance';
 import { HorrorAudioEngine } from './audioEngine';
 import { buildSurvivorRig, buildWardenRig, type HumanoidRig, type WardenRig } from './characterBuilder';
 import { buildCampusMaterials, type CampusMaterialLibrary } from './pbrTextures';
@@ -60,7 +62,7 @@ interface BoxCollider {
   minZ: number;
   maxZ: number;
   doorId?: string;
-  elevatorFloor?: 0 | 1;
+  elevatorFloor?: FloorIndex;
 }
 
 interface DoorVisual {
@@ -125,13 +127,12 @@ export class CampusGameEngine {
   private materials: CampusMaterialLibrary | null = null;
   private camera: FreeCamera | null = null;
   private flashlight: SpotLight | null = null;
+  private flashlightShadows: ShadowGenerator | null = null;
   private hemiLight: HemisphericLight | null = null;
   private moonLight: DirectionalLight | null = null;
   private sanityPipeline: DefaultRenderingPipeline | null = null;
   private smoothedDread = 0;
   private lightCullTimer = 0;
-  private lowFpsTimer = 0;
-  private adaptiveScaleOffset = 0;
   private rainSystem: ParticleSystem | null = null;
   private dustSystem: ParticleSystem | null = null;
   private zoneLights: Array<{ light: PointLight; baseIntensity: number; flicker: boolean; indoor: boolean; phase: number }> = [];
@@ -140,6 +141,16 @@ export class CampusGameEngine {
   private doors = new Map<string, DoorVisual>();
   private items = new Map<string, ItemVisual>();
   private remotePeers = new Map<string, RemotePeerVisual>();
+  private surveillance:'cctv'|'drone'|null=null;
+  private cameraIndex=0;
+  private dronePosition=new Vector3();
+  private droneYaw=0;
+  private dronePitch=0;
+  private droneCharge=DRONE_SECONDS;
+  private scanCooldown=0;
+  private surveillanceLight:SpotLight|null=null;
+  private droneVisual:TransformNode|null=null;
+  private droneRotors:Mesh[]=[];
   private selfRig: HumanoidRig | null = null;
   private wardenRig: WardenRig | null = null;
   private swayTrees: Array<{ node: TransformNode; phase: number }> = [];
@@ -149,15 +160,12 @@ export class CampusGameEngine {
   private elevatorCab: TransformNode | null = null;
   private elevatorCabLight: PointLight | null = null;
   private elevatorCabDoors: { left: Mesh; right: Mesh } | null = null;
-  private elevatorLandingDoors: Record<0 | 1, { left: Mesh; right: Mesh } | null> = { 0: null, 1: null };
-  private elevatorIndicatorMats: { ground: PBRMaterial | null; upper: PBRMaterial | null } = { ground: null, upper: null };
-  private elevatorY = ELEVATOR_CONFIG.groundY;
-  private elevatorFloor: 0 | 1 = 0;
-  private elevatorTargetFloor: 0 | 1 = 0;
-  private elevatorState: 'idle' | 'closing' | 'moving' | 'opening' = 'idle';
-  private elevatorDoorOpen = 1; // 0 closed .. 1 open
-  private elevatorMoveProgress = 0;
-  private elevatorStartY = ELEVATOR_CONFIG.groundY;
+  private elevatorLandingDoors = new Map<FloorIndex, {left:Mesh;right:Mesh}>();
+  private elevatorIndicatorMats = new Map<FloorIndex,PBRMaterial>();
+  private lift: LiftState = initialLift();
+  private get elevatorY(){return this.lift.y;}
+  private get elevatorState(){return this.lift.phase;}
+  private liftLockedIn(){return this.isPlayerInElevatorCab() && (this.lift.phase==='closing'||this.lift.phase==='moving');}
   public audio = new HorrorAudioEngine();
   public rendererType = 'WebGL 2';
 
@@ -175,6 +183,11 @@ export class CampusGameEngine {
   private isMultiplayer = false;
   private difficulty: DifficultyLevel = 'normal';
   private disposed = false;
+  private inputBlocked = false;
+  private escaped = false;
+  private escapeRetrySec = 0;
+  private adaptiveScale = 1;
+  private qualityTimer = 0;
 
   // Player physics & vitals
   private pos = new Vector3(STATION_POSITIONS.playerSpawn.x, 0, STATION_POSITIONS.playerSpawn.z);
@@ -267,12 +280,14 @@ export class CampusGameEngine {
     let engine: Engine | WebGPUEngine | null = null;
     const wantAA = this.settings.graphics !== 'low';
     if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
+      let wgpu: WebGPUEngine | null = null;
       try {
-        const wgpu = new WebGPUEngine(this.canvas, { antialias: wantAA, adaptToDeviceRatio: true });
+        wgpu = new WebGPUEngine(this.canvas, { antialias: wantAA, adaptToDeviceRatio: true });
         await wgpu.initAsync();
         engine = wgpu;
         this.rendererType = 'WebGPU';
       } catch {
+        wgpu?.dispose();
         engine = null;
       }
     }
@@ -285,10 +300,9 @@ export class CampusGameEngine {
       });
       this.rendererType = engine.webGLVersion >= 2 ? 'WebGL 2' : 'WebGL 1';
     }
+    if (this.disposed) { engine.dispose(); return this.rendererType; }
     this.engine = engine;
-    this.canvas.addEventListener('webglcontextlost', (e) => {
-      e.preventDefault();
-    });
+    this.canvas.addEventListener('webglcontextlost', this.handleContextLost);
 
     const scene = new Scene(engine);
     scene.clearColor = new Color4(0.025, 0.032, 0.048, 1);
@@ -367,18 +381,56 @@ export class CampusGameEngine {
     this.wardenRig = buildWardenRig(scene);
     this.wardenRig.root.position.copyFrom(this.monsterPos);
 
+    // Realtime flashlight shadows on high presets; avoid a full extra scene pass on phones.
+    try {
+      this.flashlightShadows = new ShadowGenerator(512, fl);
+      this.flashlightShadows.usePoissonSampling = true;
+      this.flashlightShadows.bias = 0.002;
+      this.flashlightShadows.normalBias = 0.015;
+      for (const mesh of this.wardenRig.root.getChildMeshes()) this.flashlightShadows.addShadowCaster(mesh);
+      for (const door of this.doors.values()) for (const mesh of door.pivot.getChildMeshes()) this.flashlightShadows.addShadowCaster(mesh);
+    } catch {
+      this.flashlightShadows?.dispose();
+      this.flashlightShadows = null;
+    }
+
     this.applyGraphicsSettings(this.settings);
     this.bindInputEvents();
 
     engine.runRenderLoop(() => {
       if (this.disposed) return;
       const dt = Math.min(0.05, engine.getDeltaTime() / 1000);
+      this.updateAdaptiveQuality(dt, engine.getFps());
       this.update(dt);
       scene.render();
     });
 
     window.addEventListener('resize', this.handleResize);
     return this.rendererType;
+  }
+
+  private handleContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.clearInput();
+    this.callbacks.onEventToast('Graphics context lost. The browser is attempting recovery.');
+  };
+
+  private baseScale(): number {
+    return { low: 2.0, medium: 1.4, high: 1, ultra: 0.85 }[this.settings.graphics];
+  }
+
+  private updateAdaptiveQuality(dt: number, fps: number): void {
+    if (!this.settings.adaptiveQuality || !this.active || this.paused || !this.engine) return;
+    this.qualityTimer += dt;
+    if (this.qualityTimer < 3) return;
+    this.qualityTimer = 0;
+    if (!Number.isFinite(fps) || fps <= 0) return;
+    const next = fps < 25 ? Math.min(2.5, this.adaptiveScale + 0.25)
+      : fps > 52 ? Math.max(this.baseScale(), this.adaptiveScale - 0.125) : this.adaptiveScale;
+    if (next !== this.adaptiveScale) {
+      this.adaptiveScale = next;
+      this.engine.setHardwareScalingLevel(next);
+    }
   }
 
   private handleResize = (): void => {
@@ -420,6 +472,7 @@ export class CampusGameEngine {
 
     // Build each zone floor, ceiling, and subtle zone lighting
     for (const z of CAMPUS_ZONES) {
+      if(z.floorY<0) continue; // inaccessible legacy basement geometry intersected the ground slab
       const floorMat =
         z.floorType === 'asphalt'
           ? mats.floorAsphaltWet
@@ -488,28 +541,7 @@ export class CampusGameEngine {
       });
     }
 
-    // Outer campus perimeter walls keeping every wing enclosed cleanly
-    this.addWallBox(scene, 'wall_outer_west', -31.2, 2.2, 1, 0.4, 4.4, 46, mats.wallConcrete);
-    this.addWallBox(scene, 'wall_outer_east', 31.2, 2.2, 1, 0.4, 4.4, 46, mats.wallConcrete);
-    this.addWallBox(scene, 'wall_outer_south', 0, 2.2, -21.2, 62.8, 4.4, 0.4, mats.wallConcrete);
-    this.addWallBox(scene, 'wall_outer_north_l', -16.8, 2.2, 23.0, 29.2, 4.4, 0.4, mats.wallConcrete);
-    this.addWallBox(scene, 'wall_outer_north_r', 16.8, 2.2, 23.0, 29.2, 4.4, 0.4, mats.wallConcrete);
-    // North Exit alcove walls
-    this.addWallBox(scene, 'exit_alc_l', -5.2, 2.2, 27, 0.4, 4.4, 8, mats.wallConcrete);
-    this.addWallBox(scene, 'exit_alc_r', 5.2, 2.2, 27, 0.4, 4.4, 8, mats.wallConcrete);
-    this.addWallBox(scene, 'exit_alc_back', 0, 2.2, 31.0, 10.8, 4.4, 0.4, mats.wallConcrete);
-
-    // Courtyard colonnade facades with glass windows letting lightning illuminate interiors
-    this.addWallBox(scene, 'court_s_l', -6.8, 2.0, -11, 10.4, 4.0, 0.35, mats.wallHall);
-    this.addWallBox(scene, 'court_s_r', 6.8, 2.0, -11, 10.4, 4.0, 0.35, mats.wallHall);
-    // Glass upper window strip
-    this.addWallBox(scene, 'court_s_glass', 0, 3.25, -11, 3.2, 1.3, 0.08, mats.glassDark, false);
-
-    // West & East courtyard arches/pillars (open walkways to corridors)
-    for (let pz = -8; pz <= 8; pz += 8) {
-      this.addWallBox(scene, `col_w_${pz}`, -11, 2.0, pz, 0.7, 4.0, 0.7, mats.wallConcrete);
-      this.addWallBox(scene, `col_e_${pz}`, 11, 2.0, pz, 0.7, 4.0, 0.7, mats.wallConcrete);
-    }
+    this.buildGroundArchitecture(scene);
 
     // Center courtyard weathered monument / campus clock plinth
     this.addWallBox(scene, 'courtyard_plinth', 0, 0.55, 0, 2.4, 1.1, 2.4, mats.wallConcrete);
@@ -522,21 +554,6 @@ export class CampusGameEngine {
     bronzeBell.material = mats.generatorRust;
     bronzeBell.freezeWorldMatrix();
 
-    // Wing interior dividers with doorway openings
-    this.addWallBox(scene, 'div_west_1', -17, 2.0, -11.5, 0.3, 4.0, 8.8, mats.wallHall);
-    this.addWallBox(scene, 'div_west_2', -17, 2.0, 0.0, 0.3, 4.0, 9.6, mats.wallHall);
-    this.addWallBox(scene, 'div_west_3', -17, 2.0, 12.2, 0.3, 4.0, 8.0, mats.wallHall);
-    this.addWallBox(scene, 'div_east_1', 17, 2.0, -11.5, 0.3, 4.0, 8.8, mats.wallHall);
-    this.addWallBox(scene, 'div_east_2', 17, 2.0, -0.5, 0.3, 4.0, 8.8, mats.wallHall);
-    this.addWallBox(scene, 'div_east_3', 17, 2.0, 10.5, 0.3, 4.0, 7.6, mats.wallHall);
-
-    // Room cross-walls
-    this.addWallBox(scene, 'cross_admin', -8, 2.0, -12.6, 0.3, 4.0, 5.2, mats.wallWood);
-    this.addWallBox(scene, 'cross_sec', 9, 2.0, -12.6, 0.3, 4.0, 5.2, mats.wallLab);
-    this.addWallBox(scene, 'cross_eng_ee', -24, 2.0, -1.0, 13.5, 4.0, 0.3, mats.wallLab);
-    this.addWallBox(scene, 'cross_comp_fac', 24, 2.0, -0.5, 13.5, 4.0, 0.3, mats.wallLab);
-    this.addWallBox(scene, 'cross_fac_clinic', 24, 2.0, 10.0, 13.5, 4.0, 0.3, mats.wallHall);
-
     // Environmental furniture & architectural storytelling
     this.buildFurniture(scene);
 
@@ -545,6 +562,7 @@ export class CampusGameEngine {
     this.buildCourtyardStaircase(scene);
     this.buildCampusSurroundings(scene);
     this.buildUploadedProps(scene);
+    this.buildSurveillance(scene);
 
     // Cropped wood door texture from user asset (removes white studio edges cleanly)
     const woodDoorTex = this.createCroppedTexture(
@@ -568,15 +586,19 @@ export class CampusGameEngine {
       pivot.position.set(d.x - (Math.cos(d.rotationY) * d.width) / 2, d.y, d.z + (Math.sin(d.rotationY) * d.width) / 2);
       pivot.rotation.y = d.rotationY;
 
-      const panel = MeshBuilder.CreateBox(`door_mesh_${d.id}`, { width: d.width, height: d.height, depth: 0.14 }, scene);
+      const panel = MeshBuilder.CreateBox(`door_mesh_${d.id}`, { width: d.width - 0.05, height: d.height, depth: 0.14 }, scene);
       panel.parent = pivot;
       panel.position.set(d.width / 2, d.height / 2, 0);
-      panel.material = d.isExit || d.requiresPower ? mats.doorMetal : mats.doorWood;
+      panel.material = d.id === 'door_entrance_court' ? mats.glassDark : d.isExit || d.requiresPower ? mats.doorMetal : mats.doorWood;
+      if(d.id==='door_entrance_court'){
+        for(const x of [-d.width/2+0.055,d.width/2-0.055,0]){const frame=MeshBuilder.CreateBox('glass_door_frame_'+x,{width:0.075,height:d.height,depth:0.18},scene);frame.parent=panel;frame.position.x=x;frame.material=mats.doorMetal;}
+        for(const y of [-d.height/2+0.045,d.height/2-0.045]){const frame=MeshBuilder.CreateBox('glass_door_rail_'+y,{width:d.width,height:0.09,depth:0.18},scene);frame.parent=panel;frame.position.y=y;frame.material=mats.doorMetal;}
+      }
 
-      if (!d.isExit && !d.requiresPower) {
+      if (!d.isExit && !d.requiresPower && d.id !== 'door_entrance_court') {
         // Apply crisp upright wooden door face with silver lever handle & hinges on BOTH sides
         for (const side of [-1, 1] as const) {
-          const face = MeshBuilder.CreatePlane(`door_face_${d.id}_${side}`, { width: d.width - 0.02, height: d.height - 0.02 }, scene);
+          const face = MeshBuilder.CreatePlane(`door_face_${d.id}_${side}`, { width: d.width - 0.075, height: d.height - 0.04 }, scene);
           face.parent = panel;
           face.position.set(0, 0, side * 0.082);
           face.rotation.y = side > 0 ? Math.PI : 0;
@@ -605,8 +627,8 @@ export class CampusGameEngine {
       this.colliders.push({
         minX: d.x - (cos > 0.5 ? d.width / 2 : 0.25),
         maxX: d.x + (cos > 0.5 ? d.width / 2 : 0.25),
-        minY: 0,
-        maxY: d.height,
+        minY: d.y,
+        maxY: d.y + d.height,
         minZ: d.z - (cos > 0.5 ? 0.25 : d.width / 2),
         maxZ: d.z + (cos > 0.5 ? 0.25 : d.width / 2),
         doorId: d.id,
@@ -680,7 +702,8 @@ export class CampusGameEngine {
       const isCard = item.type.startsWith('keycard');
       const isKey = item.type === 'exit_key';
       const isNote = item.type === 'note';
-      const mesh = isCard || isNote
+      const isTool=item.type==='drone'||item.type==='scanner';
+      const mesh = isTool ? MeshBuilder.CreateBox('tool_'+item.id,{width:item.type==='drone'?0.54:0.22,height:0.13,depth:0.36},scene) : isCard || isNote
         ? MeshBuilder.CreateBox(`item_${item.id}`, { width: isNote ? 0.32 : 0.28, height: 0.03, depth: isNote ? 0.42 : 0.18 }, scene)
         : isKey
           ? MeshBuilder.CreateTorus(`item_${item.id}`, { diameter: 0.28, thickness: 0.05 }, scene)
@@ -689,7 +712,7 @@ export class CampusGameEngine {
 
       const mat = new PBRMaterial(`item_mat_${item.id}`, scene);
       mat.albedoColor = Color3.FromHexString(
-        isCard ? '#38bdf8' : isKey ? '#eab308' : item.type === 'fuse' ? '#f97316' : item.type === 'medkit' ? '#ef4444' : isNote ? '#e5dcc5' : '#22c55e',
+        isTool ? '#64d9c7' : isCard ? '#38bdf8' : isKey ? '#eab308' : item.type === 'fuse' ? '#f97316' : item.type === 'medkit' ? '#ef4444' : isNote ? '#e5dcc5' : '#22c55e',
       );
       mat.emissiveColor = mat.albedoColor.scale(0.55);
       mat.roughness = 0.32;
@@ -704,8 +727,93 @@ export class CampusGameEngine {
         light.range = 4.0;
       }
 
+      if(isTool) {
+        const detailMat=new PBRMaterial('tool_detail_'+item.id,scene);detailMat.albedoColor=Color3.FromHexString('#27343c');detailMat.metallic=0.65;detailMat.roughness=0.42;
+        if(item.type==='drone')for(const x of [-0.29,0.29])for(const z of [-0.21,0.21]){
+          const rotor=MeshBuilder.CreateTorus('pickup_rotor_'+item.id+x+z,{diameter:0.24,thickness:0.028,tessellation:16},scene);rotor.parent=mesh;rotor.position.set(x,0.05,z);rotor.material=detailMat;
+        }else{
+          const screen=MeshBuilder.CreateBox('scanner_screen',{width:0.15,height:0.012,depth:0.19},scene);screen.parent=mesh;screen.position.y=0.076;screen.material=mat;
+        }
+      }
       this.items.set(item.id, { id: item.id, mesh, light, collected: false });
     }
+  }
+
+  private buildSurveillance(scene:Scene):void {
+    const metal=this.materials!.doorMetal;
+    const dark=new PBRMaterial('surveillance_housing',scene);dark.albedoColor=Color3.FromHexString('#222b32');dark.roughness=0.5;dark.metallic=0.55;
+    const led=new PBRMaterial('surveillance_led',scene);led.albedoColor=Color3.FromHexString('#75e6bc');led.emissiveColor=Color3.FromHexString('#13ed99');
+    for(const feed of CAMERA_FEEDS){
+      const housing=MeshBuilder.CreateBox('cctv_'+feed.id,{width:0.25,height:0.18,depth:0.42},scene);
+      housing.position.set(feed.x,feed.y,feed.z);housing.lookAt(new Vector3(feed.targetX,feed.targetY,feed.targetZ));housing.material=dark;
+      const lens=MeshBuilder.CreateCylinder('cctv_lens_'+feed.id,{diameter:0.11,height:0.045,tessellation:12},scene);lens.parent=housing;lens.rotation.x=Math.PI/2;lens.position.z=0.23;lens.material=led;
+    }
+    const pos=CCTV_CONSOLE;
+    this.addWallBox(scene,'security_cctv_console',pos.x,0.45,pos.z-0.7,3.2,0.9,0.65,metal);
+    for(let i=0;i<4;i++){
+      const monitor=MeshBuilder.CreateBox('security_monitor_'+i,{width:0.71,height:0.48,depth:0.1},scene);monitor.position.set(pos.x+(i-1.5)*0.78,1.35,pos.z-0.82);monitor.material=dark;
+      const tex=this.createSignTexture(scene,'cctv_monitor_tex_'+i,'CAM SYSTEM','[ E ] INSPECT','#0a2522','#67d4b5');
+      const screenMat=new PBRMaterial('cctv_screen_'+i,scene);screenMat.albedoTexture=tex;screenMat.emissiveTexture=tex;screenMat.emissiveColor=Color3.White().scale(0.55);
+      const screen=MeshBuilder.CreatePlane('security_screen_'+i,{width:0.65,height:0.41},scene);screen.position.set(monitor.position.x,1.35,pos.z-0.756);screen.rotation.y=Math.PI;screen.material=screenMat;
+    }
+    this.surveillanceLight=new SpotLight('recon_illumination',Vector3.Zero(),new Vector3(0,-0.25,1),Math.PI*0.65,1.6,scene);this.surveillanceLight.diffuse=Color3.FromHexString('#b0e5cb');this.surveillanceLight.intensity=0;this.surveillanceLight.range=16;
+    const drone=new TransformNode('recon_drone',scene);this.droneVisual=drone;
+    const body=MeshBuilder.CreateBox('drone_body',{width:0.32,height:0.13,depth:0.45},scene);body.parent=drone;body.material=dark;
+    for(const x of [-0.28,0.28])for(const z of [-0.24,0.24]){
+      const arm=MeshBuilder.CreateBox('drone_arm_'+x+z,{width:0.56,height:0.045,depth:0.045},scene);arm.parent=drone;arm.position.set(x/2,0,z);arm.material=metal;
+      const rotor=MeshBuilder.CreateTorus('drone_guard_'+x+z,{diameter:0.26,thickness:0.025,tessellation:16},scene);rotor.parent=drone;rotor.position.set(x,0.055,z);rotor.material=metal;
+      const blade=MeshBuilder.CreateBox('drone_blade_'+x+z,{width:0.22,height:0.018,depth:0.035},scene);blade.parent=drone;blade.position.copyFrom(rotor.position);blade.material=led;this.droneRotors.push(blade);
+    }
+    drone.setEnabled(false);
+  }
+  private closeSurveillance():void {
+    this.surveillance=null;this.surveillanceLight&&(this.surveillanceLight.intensity=0);this.droneVisual?.setEnabled(false);this.clearInput();
+  }
+  public exitSurveillance():void {this.closeSurveillance();}
+  public selectCamera(index:number):void {
+    if(this.surveillance!=='cctv')return;
+    this.cameraIndex=(index+CAMERA_FEEDS.length)%CAMERA_FEEDS.length;this.audio.playClick();
+  }
+  public toggleDrone():void {
+    if(this.surveillance==='drone'){this.closeSurveillance();this.callbacks.onEventToast('Drone recalled.');return;}
+    if(!this.active||this.paused||this.escaped||this.incapacitated||this.hidingSpotId||this.isPlayerInElevatorCab()||this.surveillance)return;
+    if(!this.inventory.some(i=>i.type==='drone')){this.callbacks.onEventToast('Find the recon drone in Computer Laboratory.');return;}
+    if(this.droneCharge<=0){this.callbacks.onEventToast('Drone depleted. Pick up another battery to recharge.');return;}
+    this.dronePosition.set(this.pos.x,this.pos.y+1.4,this.pos.z);this.droneYaw=this.yaw;this.dronePitch=0.1;
+    this.surveillance='drone';this.clearInput();this.droneVisual?.setEnabled(true);
+    this.callbacks.onEventToast('Drone deployed. Your body is still vulnerable.');
+  }
+  public scanMotion():void {
+    if(!this.active||this.paused||this.incapacitated||this.escaped||this.surveillance)return;
+    if(!this.inventory.some(i=>i.type==='scanner')){this.callbacks.onEventToast('Find the motion scanner in EE Lab.');return;}
+    if(this.scanCooldown>0){this.callbacks.onEventToast('Scanner cooling down: '+Math.ceil(this.scanCooldown)+'s');return;}
+    this.scanCooldown=12;this.audio.playClick();
+    const dist=Vector3.Distance(this.monsterPos,this.pos);
+    this.callbacks.onEventToast(dist<=28?'Motion detected · '+Math.round(dist)+'m · '+FLOORS[closestFloor(this.monsterPos.y)].label:'No motion detected within 28m.');
+  }
+  private updateSurveillance(dt:number,inputX:number,inputZ:number):void {
+    if(!this.surveillance||!this.camera)return;
+    if(this.incapacitated||this.escaped||this.health<=0){this.closeSurveillance();return;}
+    let eye:Vector3,target:Vector3;
+    if(this.surveillance==='cctv'){
+      const f=CAMERA_FEEDS[this.cameraIndex];eye=new Vector3(f.x,f.y,f.z);target=new Vector3(f.targetX,f.targetY,f.targetZ);
+    }else{
+      this.droneCharge=Math.max(0,this.droneCharge-dt);
+      if(this.droneCharge===0){this.closeSurveillance();this.callbacks.onEventToast('Drone battery depleted.');return;}
+      const floor=FLOORS[closestFloor(this.pos.y)].y;
+      const dx=(Math.sin(this.droneYaw)*inputZ+Math.cos(this.droneYaw)*inputX)*3.1*dt;
+      const dz=(Math.cos(this.droneYaw)*inputZ-Math.sin(this.droneYaw)*inputX)*3.1*dt;
+      const p=this.dronePosition;
+      const allowed=(x:number,z:number)=>!(x>SHAFT_BOUNDS.minX&&x<SHAFT_BOUNDS.maxX&&z>SHAFT_BOUNDS.minZ&&z<SHAFT_BOUNDS.maxZ) && Math.hypot(x-this.pos.x,z-this.pos.z)<=DRONE_MAX_RANGE && !this.collidesAt(x,z,0.26,p.y-0.2,0.4) && (floor===0 || this.getFloorHeightAt(x,z,floor)===floor);
+      if(!this.inputBlocked){if(allowed(p.x+dx,p.z))p.x+=dx;if(allowed(p.x,p.z+dz))p.z+=dz;}
+      const dir=new Vector3(Math.sin(this.droneYaw)*Math.cos(this.dronePitch),-Math.sin(this.dronePitch),Math.cos(this.droneYaw)*Math.cos(this.dronePitch));
+      eye=p.add(dir.scale(0.34));target=eye.add(dir);
+      if(this.droneVisual){this.droneVisual.position.copyFrom(p);this.droneVisual.rotation.y=this.droneYaw;}
+      for(const rotor of this.droneRotors)rotor.rotation.y+=dt*44;
+    }
+    this.camera.position.copyFrom(eye);this.camera.setTarget(target);this.camera.fov=1.33;
+    if(this.surveillanceLight){this.surveillanceLight.position.copyFrom(eye);this.surveillanceLight.direction=target.subtract(eye).normalize();this.surveillanceLight.intensity=this.surveillance==='drone'?2.8:2;}
+    if(this.selfRig){this.selfRig.root.setEnabled(true);this.selfRig.root.position.copyFrom(this.pos);this.selfRig.root.rotation.y=this.yaw;this.selfRig.animate(dt,{moving:false,sprinting:false,crouching:this.crouching,incapacitated:this.incapacitated,flashlightOn:this.flashlightOn});}
   }
 
   private buildFurniture(scene: Scene): void {
@@ -833,10 +941,133 @@ export class CampusGameEngine {
     return tex;
   }
 
+  /** Wall masonry uses the same apertures as the door/window geometry. */
+  private buildApertureWall(scene:Scene,id:string,axis:'x'|'z',fixed:number,start:number,end:number,base:number,top:number,mat:PBRMaterial,openings:WallOpening[],thickness=0.28):void {
+    const mats=this.materials!;
+    const box=(name:string,a:number,b:number,lo:number,hi:number,depth:number,material:PBRMaterial,collide=true,offset=0)=>{
+      if(b-a<0.001||hi-lo<0.001)return;
+      this.addWallBox(scene,id+'_'+name,axis==='x'?(a+b)/2:fixed+offset,(lo+hi)/2,axis==='z'?(a+b)/2:fixed+offset,axis==='x'?b-a:depth,hi-lo,axis==='z'?b-a:depth,material,collide);
+    };
+    wallRectangles(start,end,base,top,openings).forEach((r,i)=>box('masonry_'+i,r.start,r.end,r.bottom,r.top,thickness,mat));
+    // Each opening has a real frame, lintel and (for a window) a transparent collision pane.
+    openings.forEach((o,i)=>{
+      const a=o.center-o.width/2,b=o.center+o.width/2;
+      if(o.kind==='arch')return;
+      const trim=0.065, frameDepth=thickness+0.06;
+      box('jamb_l_'+i,a-trim,a+0.012,o.bottom,o.top,frameDepth,mats.doorMetal,false);
+      box('jamb_r_'+i,b-0.012,b+trim,o.bottom,o.top,frameDepth,mats.doorMetal,false);
+      box('lintel_'+i,a-trim,b+trim,o.top-0.015,o.top+trim,frameDepth,mats.doorMetal,false);
+      if(o.kind==='window'){
+        box('sill_'+i,a-0.10,b+0.10,o.bottom-0.08,o.bottom+trim,frameDepth+0.10,mats.wallConcrete,false);
+        box('glass_'+i,a+trim,b-trim,o.bottom+trim,o.top-trim,0.045,mats.glassDark,true);
+        box('mullion_'+i,o.center-0.032,o.center+0.032,o.bottom,o.top,frameDepth,mats.doorMetal,false);
+        box('transom_'+i,a,b,(o.bottom+o.top)/2-0.03,(o.bottom+o.top)/2+0.03,frameDepth,mats.doorMetal,false);
+        // Solid sill-to-header area blocks traversal through the glass and frame edges.
+        const minX=axis==='x'?a:fixed-0.09,maxX=axis==='x'?b:fixed+0.09;
+        const minZ=axis==='z'?a:fixed-0.09,maxZ=axis==='z'?b:fixed+0.09;
+        this.colliders.push({minX,maxX,minZ,maxZ,minY:o.bottom,maxY:o.top});
+      }
+    });
+  }
+
+  private buildGroundArchitecture(scene:Scene):void {
+    const m=this.materials!;
+    const door=(id:string):WallOpening=>{
+      const d=CAMPUS_DOORS.find(v=>v.id===id)!;
+      return {center:Math.abs(Math.cos(d.rotationY))>0.5?d.x:d.z,width:d.width+0.12,bottom:d.y,top:d.y+d.height+0.06,kind:'door'};
+    };
+    const win=(center:number,width=2.1):WallOpening=>({center,width,bottom:1.12,top:3.12,kind:'window'});
+    const arch=(center:number,width:number):WallOpening=>({center,width,bottom:0,top:3.25,kind:'arch'});
+    const wall=(id:string,axis:'x'|'z',fixed:number,a:number,b:number,openings:WallOpening[]=[],mat=m.wallHall,h=4.4)=>this.buildApertureWall(scene,id,axis,fixed,a,b,0,h,mat,openings);
+    wall('wall_outer_west','z',-31.2,-21.4,23.2,[win(-16),win(-6),win(6),win(17)],m.wallConcrete);
+    wall('wall_outer_east','z',31.2,-21.4,23.2,[win(-6),win(5),win(15)],m.wallConcrete);
+    wall('wall_outer_south','x',-21.2,-31.4,31.4,[win(-25),win(-15),win(-4),win(4),win(16),win(26)],m.wallConcrete);
+    wall('wall_outer_north','x',23,-31.4,31.4,[win(-24),win(-10,2.6),door('door_emergency_exit'),win(9,2.6),win(24)],m.wallConcrete);
+    wall('exit_alc_left','z',-5.2,23,31.2,[],m.wallConcrete);
+    wall('exit_alc_right','z',5.2,23,31.2,[],m.wallConcrete);
+    wall('exit_alc_back','x',31,-5.4,5.4,[],m.wallConcrete);
+    wall('court_s_facade','x',-11,-11,9,[win(-5.7,1.8),door('door_entrance_court'),win(5.7,1.8)]);
+    wall('security_north','x',-11,9,31.2,[win(16,2.4),win(26,2.4)],m.wallLab);
+    wall('admin_partition','z',-8,-21.2,-11,[door('door_admin')],m.wallWood);
+    wall('security_partition','z',9,-21.2,-11,[door('door_security')],m.wallLab);
+    wall('restroom_partition','z',-19,-21.2,-11,[door('door_restrooms')]);
+    // Close classroom walls except precisely sized doorway cutouts.
+    wall('west_corridor_partition','z',-17,-11,13,[door('door_eng_class'),door('door_ee_lab')]);
+    wall('east_corridor_partition','z',17,-11,10,[door('door_comp_lab'),door('door_faculty')]);
+    wall('clinic_partition','z',18,10,23,[door('door_clinic')]);
+    wall('storage_partition','z',-19,13,23,[door('door_storage')]);
+    wall('cross_eng_ee','x',-1,-31.2,-17,[],m.wallLab);
+    wall('cross_comp_fac','x',-0.5,17,31.2,[],m.wallLab);
+    wall('cross_fac_clinic','x',10,18,31.2,[],m.wallHall);
+    wall('north_court_arcade','x',11,-17,17,[arch(-10,3.8),arch(0,4.2),arch(10,3.8)],m.wallHall,3.8);
+    // Columns keep the open courtyard circulation readable.
+    for(const pz of [-8,0,8])for(const x of [-11,11])this.addWallBox(scene,'arcade_column_'+x+'_'+pz,x,2,pz,0.55,4,0.55,m.wallConcrete);
+  }
+
+  private buildUpperStoreys(scene:Scene):void {
+    const m=this.materials!;
+    const b=BUILDING_BOUNDS,sh=SHAFT_BOUNDS;
+    const slab=(id:string,x0:number,x1:number,z0:number,z1:number,y:number)=>{
+      if(x1<=x0||z1<=z0)return;
+      this.addWallBox(scene,id,(x0+x1)/2,y-0.12,(z0+z1)/2,x1-x0,0.24,z1-z0,m.floorConcrete,false);
+    };
+    const glass=(center:number,width=2.25):WallOpening=>({center,width,bottom:1.05,top:3.05,kind:'window'});
+    for(const f of FLOORS.slice(1)){
+      const y=f.y,prefix='level_'+f.index;
+      // All deck slabs have a real open shaft, not a ceiling across the elevator.
+      slab(prefix+'_west',b.minX,sh.minX,b.minZ,b.maxZ,y);
+      slab(prefix+'_east',sh.maxX,b.maxX,b.minZ,b.maxZ,y);
+      slab(prefix+'_north',sh.minX,sh.maxX,sh.maxZ,b.maxZ,y);
+      slab(prefix+'_south',sh.minX,sh.maxX,b.minZ,sh.minZ,y);
+      const wall=(id:string,axis:'x'|'z',fixed:number,a:number,c:number,holes:WallOpening[]=[],mat=m.wallConcrete)=>{
+        this.buildApertureWall(scene,prefix+'_'+id,axis,fixed,a,c,y,y+FLOOR_HEIGHT,mat,holes.map(o=>({...o,bottom:o.bottom+y,top:o.top+y})),0.26);
+      };
+      wall('rear','x',b.minZ,b.minX,b.maxX,[glass(-7,2.4),glass(0,2.4),glass(9,1.5)]);
+      wall('west','z',b.minX,b.minZ,b.maxZ,[glass(-18.8,2.1),glass(-13.7,2.1)]);
+      wall('east','z',b.maxX,b.minZ,b.maxZ,[glass(-18.8,2.1),glass(-13.7,2.1)]);
+      // Terrace front is open to the courtyard with a parapet; upper halls have real windows.
+      if(f.index===1){
+        this.addWallBox(scene,prefix+'_parapet',(STAIR_BOUNDS.maxX+b.maxX)/2,y+0.6,b.maxZ,b.maxX-STAIR_BOUNDS.maxX,1.2,0.22,m.wallConcrete);
+        this.addWallBox(scene,prefix+'_parapet_small',(b.minX+STAIR_BOUNDS.minX)/2,y+0.6,b.maxZ,STAIR_BOUNDS.minX-b.minX,1.2,0.22,m.wallConcrete);
+      }else{
+        wall('court_front','x',b.maxZ,b.minX,b.maxX,[{center:(STAIR_BOUNDS.minX+STAIR_BOUNDS.maxX)/2,width:STAIR_BOUNDS.maxX-STAIR_BOUNDS.minX,bottom:0,top:3.3,kind:'arch'},glass(-2.1,2.9),glass(2.7,2.9),glass(7.8,2.9)]);
+      }
+      const rooms=UPPER_ROOMS.filter(r=>r.floor===f.index);
+      wall('room_front','x',-16.7,b.minX,3.65,rooms.map(r=>({center:r.doorX,width:1.77,bottom:0,top:2.51,kind:'door'})),m.wallHall);
+      wall('room_divide','z',-3,b.minZ,-16.7,[],m.wallHall);
+      wall('room_end','z',3.65,b.minZ,-16.7,[],m.wallHall);
+      // Real interior furniture on every upper level; preserve clear door and lift corridors.
+      for(const r of rooms){
+        const cx=(r.minX+r.maxX)/2;
+        for(let i=0;i<2;i++) {
+          const x=cx+(i===0?-1.5:1.5);
+          this.addWallBox(scene,prefix+'_'+r.id+'_desk_'+i,x,y+0.43,-19.35,1.45,0.86,0.8,m.deskWood);
+          this.addWallBox(scene,prefix+'_'+r.id+'_locker_'+i,r.minX+0.44,y+1.05,-18.7-i*0.95,0.62,2.1,0.75,m.lockerSteel);
+        }
+        const signTex=this.createSignTexture(scene,prefix+'_room_sign_'+r.id,r.name.toUpperCase(),f.label+' · AFTER HOURS','#171b21','#d19b61');
+        const signMat=new PBRMaterial(prefix+'_room_signmat_'+r.id,scene);
+        signMat.albedoTexture=signTex;signMat.emissiveTexture=signTex;signMat.emissiveColor=Color3.White().scale(0.45);
+        const sign=MeshBuilder.CreatePlane(prefix+'_room_sign_'+r.id,{width:2.4,height:0.35},scene);
+        sign.position.set(r.doorX,y+2.8,-16.53);sign.rotation.y=Math.PI;sign.material=signMat;
+      }
+      for(const x of [-7,0,7]){
+        const fixture=this.addWallBox(scene,prefix+'_tube_'+x,x,y+3.55,-14.4,1.4,0.08,0.22,m.doorMetal,false);
+        const light=new PointLight(prefix+'_light_'+x,new Vector3(x,y+3.3,-14.4),scene);
+        light.diffuse=Color3.FromHexString(f.index===3?'#b9c9dd':'#d9c7a9');
+        light.intensity=0.8;light.range=9;
+        this.zoneLights.push({light,baseIntensity:0.8,flicker:true,indoor:true,phase:f.index+x});
+        fixture.receiveShadows=true;
+      }
+      for(const x of [-10.55,10.55])this.addWallBox(scene,prefix+'_column_'+x,x,y+FLOOR_HEIGHT/2,-11.18,0.46,FLOOR_HEIGHT,0.46,m.wallConcrete);
+    }
+    // Cap the tower with roof and an exterior concrete band at each level.
+    slab('academic_roof',b.minX,b.maxX,b.minZ,b.maxZ,FLOORS[3].y+FLOOR_HEIGHT);
+    for(const f of FLOORS.slice(1))this.addWallBox(scene,'facade_band_'+f.index,0,f.y-0.18,b.maxZ,21.8,0.32,0.35,m.wallConcrete,false);
+  }
+
   private buildElevatorAndTerrace(scene: Scene): void {
     const mats = this.materials!;
     const ec = ELEVATOR_CONFIG;
-    const tb = UPPER_TERRACE_BOUNDS;
     const shMinX = ec.centerX - ec.width / 2;
     const shMaxX = ec.centerX + ec.width / 2;
     const shMinZ = ec.centerZ - ec.depth / 2;
@@ -907,83 +1138,10 @@ export class CampusGameEngine {
     elevConsoleMat.emissiveColor = Color3.FromHexString('#ffffff').scale(0.55);
     this.customAssets.push(elevDoorLeftMat, elevDoorRightMat, elevWallPanelMat, elevConsoleMat);
 
-    const railMat = new PBRMaterial('terrace_rail_mat', scene);
-    railMat.albedoColor = Color3.FromHexString('#22272c');
-    railMat.metallic = 0.82;
-    railMat.roughness = 0.42;
-
-    // --- 2ND FLOOR COURTYARD TERRACE SLAB (split around elevator shaft opening) ---
-    const addTerraceSlab = (id: string, x0: number, x1: number, z0: number, z1: number) => {
-      const slab = MeshBuilder.CreateBox(`terrace_floor_${id}`, { width: x1 - x0, height: 0.2, depth: z1 - z0 }, scene);
-      slab.position.set((x0 + x1) / 2, tb.floorY - 0.1, (z0 + z1) / 2);
-      slab.material = mats.floorConcrete;
-      slab.receiveShadows = true;
-      slab.freezeWorldMatrix();
-    };
-    addTerraceSlab('w', tb.minX, shMinX, tb.minZ, tb.maxZ);
-    addTerraceSlab('e', shMaxX, tb.maxX, tb.minZ, tb.maxZ);
-    addTerraceSlab('n', shMinX, shMaxX, shMaxZ, tb.maxZ);
-    addTerraceSlab('s', shMinX, shMaxX, tb.minZ, shMinZ);
-
-    // 2F Terrace safety railings (leaving stair top opening at x: -9.8..-7.4 along north edge)
-    const addRailingRun = (name: string, x0: number, x1: number, z0: number, z1: number, collide = true) => {
-      const isX = Math.abs(x1 - x0) >= Math.abs(z1 - z0);
-      const len = isX ? Math.abs(x1 - x0) : Math.abs(z1 - z0);
-      const cx = (x0 + x1) / 2;
-      const cz = (z0 + z1) / 2;
-      const topRail = MeshBuilder.CreateBox(`${name}_top`, { width: isX ? len : 0.08, height: 0.07, depth: isX ? 0.08 : len }, scene);
-      topRail.position.set(cx, tb.floorY + 1.05, cz);
-      topRail.material = railMat;
-      topRail.freezeWorldMatrix();
-      const midRail = MeshBuilder.CreateBox(`${name}_mid`, { width: isX ? len : 0.05, height: 0.05, depth: isX ? 0.05 : len }, scene);
-      midRail.position.set(cx, tb.floorY + 0.55, cz);
-      midRail.material = railMat;
-      midRail.freezeWorldMatrix();
-      const posts = Math.max(2, Math.floor(len / 2.2) + 1);
-      for (let i = 0; i < posts; i++) {
-        const t = posts === 1 ? 0.5 : i / (posts - 1);
-        const post = MeshBuilder.CreateBox(`${name}_p${i}`, { width: 0.08, height: 1.08, depth: 0.08 }, scene);
-        post.position.set(x0 + (x1 - x0) * t, tb.floorY + 0.54, z0 + (z1 - z0) * t);
-        post.material = railMat;
-        post.freezeWorldMatrix();
-      }
-      if (collide) {
-        this.colliders.push({
-          minX: Math.min(x0, x1) - 0.14,
-          maxX: Math.max(x0, x1) + 0.14,
-          minY: tb.floorY,
-          maxY: tb.floorY + 1.4,
-          minZ: Math.min(z0, z1) - 0.14,
-          maxZ: Math.max(z0, z1) + 0.14,
-        });
-      }
-    };
-    // North courtyard overlook railing (gap at -9.8..-7.4 connects to West Courtyard Staircase)
-    addRailingRun('rail_2f_n1', tb.minX, -9.8, tb.maxZ, tb.maxZ);
-    addRailingRun('rail_2f_n2', -7.4, tb.maxX, tb.maxZ, tb.maxZ);
-    // West, East, and South terrace edges
-    addRailingRun('rail_2f_w', tb.minX, tb.minX, tb.minZ, tb.maxZ);
-    addRailingRun('rail_2f_e', tb.maxX, tb.maxX, tb.minZ, tb.maxZ);
-    addRailingRun('rail_2f_s', tb.minX, tb.maxX, tb.minZ, tb.minZ);
-
-    // Subtle warm terrace string/pendant lights so upper deck reads clearly during storm
-    for (const lx of [-8.2, -1.5, 4.2, 9.0]) {
-      const lamp = new PointLight(`terrace_lt_${lx}`, new Vector3(lx, tb.floorY + 2.8, -14.2), scene);
-      lamp.diffuse = Color3.FromHexString('#e5be8a');
-      lamp.intensity = 0.72;
-      lamp.range = 12;
-      const bulb = MeshBuilder.CreateSphere(`terrace_bulb_${lx}`, { diameter: 0.2 }, scene);
-      bulb.position.set(lx, tb.floorY + 2.95, -14.2);
-      const bMat = new PBRMaterial(`terrace_bmat_${lx}`, scene);
-      bMat.emissiveColor = Color3.FromHexString('#f5c97a');
-      bulb.material = bMat;
-      const post = MeshBuilder.CreateCylinder(`terrace_post_${lx}`, { diameter: 0.09, height: 3.0 }, scene);
-      post.position.set(lx, tb.floorY + 1.5, -14.2);
-      post.material = railMat;
-    }
+    this.buildUpperStoreys(scene);
 
     // --- VERTICAL ELEVATOR SHAFT FRAME (spans Ground y=0 -> Upper Ceiling y=7.8) ---
-    const shaftH = ec.upperY + ec.height + 0.5;
+    const shaftH = FLOORS[3].y + FLOOR_HEIGHT;
     // Left, Right, Back solid shaft walls (both floors)
     const addShaftWall = (id: string, x: number, z: number, w: number, d: number) => {
       const wall = MeshBuilder.CreateBox(`elev_shaft_${id}`, { width: w, height: shaftH, depth: d }, scene);
@@ -1018,27 +1176,28 @@ export class CampusGameEngine {
     }
 
     // Front portal jambs + floor door headers + sliding landing doors + call buttons on G & 2F
-    for (const fl of [0, 1] as const) {
-      const baseY = fl === 0 ? ec.groundY : ec.upperY;
+    for (const floor of FLOORS) {
+      const fl = floor.index;
+      const baseY = floor.y;
       // Left & Right front jamb walls framing the doorway
       const jambW = (ec.width - ec.doorWidth) / 2;
       for (const side of [-1, 1] as const) {
         const jx = ec.centerX + side * (ec.doorWidth / 2 + jambW / 2);
-        const jamb = MeshBuilder.CreateBox(`elev_jamb_${fl}_${side}`, { width: jambW + 0.15, height: ec.height, depth: 0.24 }, scene);
-        jamb.position.set(jx, baseY + ec.height / 2, ec.doorZ);
+        const jamb = MeshBuilder.CreateBox(`elev_jamb_${fl}_${side}`, { width: jambW + 0.15, height: FLOOR_HEIGHT, depth: 0.24 }, scene);
+        jamb.position.set(jx, baseY + FLOOR_HEIGHT / 2, ec.doorZ);
         jamb.material = steelDark;
         jamb.freezeWorldMatrix();
         this.colliders.push({
           minX: jx - jambW / 2 - 0.08,
           maxX: jx + jambW / 2 + 0.08,
           minY: baseY,
-          maxY: baseY + ec.height,
+          maxY: baseY + FLOOR_HEIGHT,
           minZ: ec.doorZ - 0.14,
           maxZ: ec.doorZ + 0.14,
         });
       }
       // Header lintel above doorway
-      const lintelH = ec.height - ec.doorHeight;
+      const lintelH = FLOOR_HEIGHT - ec.doorHeight;
       const lintel = MeshBuilder.CreateBox(`elev_lintel_${fl}`, { width: ec.width + 0.24, height: lintelH, depth: 0.26 }, scene);
       lintel.position.set(ec.centerX, baseY + ec.doorHeight + lintelH / 2, ec.doorZ);
       lintel.material = steelDark;
@@ -1049,7 +1208,7 @@ export class CampusGameEngine {
         scene,
         `elev_sign_tex_${fl}`,
         'SERVICE LIFT',
-        fl === 0 ? 'G · LOBBY  ⇄  2F TERRACE' : '2F · TERRACE  ⇄  G LOBBY',
+        floor.label + ' · ' + floor.name.toUpperCase(),
         '#11161d',
         '#f59e0b',
       );
@@ -1069,7 +1228,7 @@ export class CampusGameEngine {
       extConsole.material = elevConsoleMat;
 
       // Exterior call button housing + glowing amber lamp
-      const callPos = fl === 0 ? ec.groundCallPos : ec.upperCallPos;
+      const callPos = {x:LIFT_CALL_X,y:baseY+1.25,z:LIFT_CALL_Z};
       const callBox = MeshBuilder.CreateBox(`elev_call_${fl}`, { width: 0.22, height: 0.36, depth: 0.1 }, scene);
       callBox.position.set(callPos.x, callPos.y, callPos.z);
       callBox.material = steelDark;
@@ -1080,8 +1239,7 @@ export class CampusGameEngine {
       btn.rotation.x = Math.PI / 2;
       btn.position.set(callPos.x, callPos.y, callPos.z + 0.06);
       btn.material = indMat;
-      if (fl === 0) this.elevatorIndicatorMats.ground = indMat;
-      else this.elevatorIndicatorMats.upper = indMat;
+      this.elevatorIndicatorMats.set(fl,indMat);
 
       // Landing double sliding doors with brushed stainless steel faces
       const halfDoorW = ec.doorWidth / 2;
@@ -1103,7 +1261,7 @@ export class CampusGameEngine {
       rightFace.rotation.y = Math.PI;
       rightFace.material = elevDoorRightMat;
 
-      this.elevatorLandingDoors[fl] = { left: leftDoor, right: rightDoor };
+      this.elevatorLandingDoors.set(fl,{ left: leftDoor, right: rightDoor });
 
       // Dynamic shaft doorway collider (passable only when cab is docked at this floor and open)
       this.colliders.push({
@@ -1145,6 +1303,16 @@ export class CampusGameEngine {
     wBack.position.set(0, (ec.height - 0.16) / 2, -ec.depth / 2 + 0.08);
     wBack.material = elevWallPanelMat;
 
+    for(const side of [-1,1]) {
+      const jambW=(ec.width-ec.doorWidth)/2;
+      const jamb=MeshBuilder.CreateBox('elev_cab_front_'+side,{width:jambW,height:ec.height-0.12,depth:0.08},scene);
+      jamb.parent=cab;jamb.position.set(side*(ec.doorWidth/2+jambW/2),(ec.height-0.12)/2,ec.depth/2-0.05);jamb.material=steelDark;
+    }
+    const floorPanelTex=this.createSignTexture(scene,'lift_floor_guide','G   2F   3F   4F','SELECT FLOOR · 1–4','#101417','#f2c178');
+    const floorPanelMat=new PBRMaterial('lift_floor_guide_mat',scene);
+    floorPanelMat.albedoTexture=floorPanelTex;floorPanelMat.emissiveTexture=floorPanelTex;floorPanelMat.emissiveColor=Color3.White().scale(0.65);
+    const floorGuide=MeshBuilder.CreatePlane('lift_floor_guide',{width:1.45,height:0.42},scene);
+    floorGuide.parent=cab;floorGuide.position.set(0,2.05,-ec.depth/2+0.13);floorGuide.rotation.y=Math.PI;floorGuide.material=floorPanelMat;
     // Interior stainless handrail
     const rail = MeshBuilder.CreateCylinder('elev_cab_rail', { diameter: 0.055, height: ec.width - 0.5 }, scene);
     rail.rotation.z = Math.PI / 2;
@@ -1202,149 +1370,55 @@ export class CampusGameEngine {
   }
 
   private buildCourtyardStaircase(scene: Scene): void {
-    const mats = this.materials!;
-    const sc = STAIRCASE_CONFIG;
-
-    // Smooth modern pale-concrete finish sampled from user's staircase reference
-    const stairConcreteTex = this.createCroppedTexture(
-      scene,
-      'asset_stair_concrete_tex',
-      '/assets/aistudio/image_9ee1a9c4.png',
-      { sx: 0.35, sy: 0.56, sw: 0.3, sh: 0.34 },
-      512,
-      512,
-      '#9ca0a2',
-    );
-    const stairConcreteMat = new PBRMaterial('asset_stair_concrete_mat', scene);
-    stairConcreteMat.albedoTexture = stairConcreteTex;
-    stairConcreteMat.roughness = 0.62;
-    stairConcreteMat.metallic = 0.06;
-
-    const stairGlassMat = new PBRMaterial('asset_stair_glass_mat', scene);
-    stairGlassMat.albedoColor = Color3.FromHexString('#9db8cc');
-    stairGlassMat.alpha = 0.32;
-    stairGlassMat.roughness = 0.08;
-    stairGlassMat.metallic = 0.28;
-
-    const woodRailMat = new PBRMaterial('asset_stair_wood_rail', scene);
-    woodRailMat.albedoColor = Color3.FromHexString('#4b3526');
-    woodRailMat.roughness = 0.48;
-    woodRailMat.metallic = 0.1;
-
-    this.customAssets.push(stairConcreteMat, stairGlassMat, woodRailMat);
-
-    const steelMat = new PBRMaterial('stair_steel_mat', scene);
-    steelMat.albedoColor = Color3.FromHexString('#252a30');
-    steelMat.metallic = 0.8;
-    steelMat.roughness = 0.4;
-
-    const stepLightMat = new PBRMaterial('stair_step_light', scene);
-    stepLightMat.emissiveColor = Color3.FromHexString('#f59e0b').scale(0.9);
-    stepLightMat.albedoColor = Color3.FromHexString('#fbbf24');
-
-    const dz = (sc.startZ - sc.endZ) / sc.steps;
-    const dy = (sc.upperY - sc.groundY) / sc.steps;
-
-    // Individual solid modern concrete treads & risers
-    for (let i = 0; i < sc.steps; i++) {
-      const zCenter = sc.startZ - (i + 0.5) * dz;
-      const topY = (i + 1) * dy;
-      const step = MeshBuilder.CreateBox(`stair_step_${i}`, { width: sc.width, height: dy + 0.08, depth: dz + 0.06 }, scene);
-      step.position.set(sc.centerX, topY - (dy + 0.08) / 2, zCenter);
-      step.material = stairConcreteMat;
-      step.receiveShadows = true;
-      step.freezeWorldMatrix();
-
-      if (i === 0 || i === sc.steps - 1) {
-        const nosing = MeshBuilder.CreateBox(`stair_nosing_${i}`, { width: sc.width - 0.04, height: 0.03, depth: 0.09 }, scene);
-        nosing.position.set(sc.centerX, topY + 0.015, zCenter + dz * 0.4);
-        nosing.material = mats.hazardStripe;
-        nosing.freezeWorldMatrix();
+    const m=this.materials!;
+    const rail=m.doorMetal;
+    for(const f of STAIR_FLIGHTS){
+      const dz=(f.toZ-f.fromZ)/STAIR_STEPS,dy=(f.toY-f.fromY)/STAIR_STEPS;
+      for(let i=0;i<STAIR_STEPS;i++){
+        const z=f.fromZ+(i+0.5)*dz, y=f.fromY+(i+1)*dy;
+        // The top face is exactly the same height as stepHeightAt(), used by player physics.
+        this.addWallBox(scene,'stair_'+f.id+'_tread_'+i,f.x,y-0.105,z,STAIR_WIDTH,0.21,Math.abs(dz)+0.012,m.floorConcrete,false);
+        this.addWallBox(scene,'stair_'+f.id+'_nosing_'+i,f.x,y+0.012,z-dz*0.42,STAIR_WIDTH-0.08,0.025,0.055,m.hazardStripe,false);
+        for(const side of [-1,1]){
+          const x=f.x+side*(STAIR_WIDTH/2+0.035);
+          // Stepped continuous barrier collision, not a single tall invisible wall.
+          this.colliders.push({minX:x-0.055,maxX:x+0.055,minY:y-0.04,maxY:y+1.15,minZ:z-Math.abs(dz)/2-0.025,maxZ:z+Math.abs(dz)/2+0.025});
+          if(i%3===0)this.addWallBox(scene,'stair_'+f.id+'_post_'+side+'_'+i,x,y+0.53,z,0.065,1.06,0.065,rail,false);
+        }
       }
-      if (i % 4 === 1) {
-        const led = MeshBuilder.CreateBox(`stair_led_${i}`, { width: 0.06, height: 0.08, depth: 0.22 }, scene);
-        led.position.set(sc.centerX + sc.width / 2 - 0.06, topY + 0.2, zCenter);
-        led.material = stepLightMat;
-        led.freezeWorldMatrix();
+      for(const side of [-1,1]){
+        const x=f.x+side*(STAIR_WIDTH/2+0.035);
+        const len=Math.hypot(f.toY-f.fromY,f.toZ-f.fromZ);
+        const handrail=MeshBuilder.CreateBox('stair_'+f.id+'_rail_'+side,{width:0.075,height:0.075,depth:len},scene);
+        handrail.position.set(x,(f.fromY+f.toY)/2+1.07,(f.fromZ+f.toZ)/2);
+        handrail.rotation.x=-Math.atan2(f.toY-f.fromY,f.toZ-f.fromZ);
+        handrail.material=rail;handrail.freezeWorldMatrix();
       }
     }
-
-    // Top landing connecting staircase smoothly to 2nd Floor Terrace
-    const landW = sc.landingMaxX - sc.landingMinX;
-    const landD = sc.landingMaxZ - sc.landingMinZ;
-    const landX = (sc.landingMinX + sc.landingMaxX) / 2;
-    const landZ = (sc.landingMinZ + sc.landingMaxZ) / 2;
-    const landing = MeshBuilder.CreateBox('stair_top_landing', { width: landW, height: 0.22, depth: landD }, scene);
-    landing.position.set(landX, sc.upperY - 0.11, landZ);
-    landing.material = stairConcreteMat;
-    landing.receiveShadows = true;
-    landing.freezeWorldMatrix();
-
-    // Steel support columns under top landing
-    for (const [cx, cz] of [
-      [sc.landingMinX + 0.2, sc.landingMaxZ - 0.2],
-      [sc.landingMaxX - 0.2, sc.landingMaxZ - 0.2],
-    ]) {
-      const col = MeshBuilder.CreateCylinder(`stair_col_${cx}`, { diameter: 0.22, height: sc.upperY }, scene);
-      col.position.set(cx, sc.upperY / 2, cz);
-      col.material = steelMat;
-      col.freezeWorldMatrix();
-      this.colliders.push({ minX: cx - 0.16, maxX: cx + 0.16, minY: 0, maxY: sc.upperY, minZ: cz - 0.16, maxZ: cz + 0.16 });
+    for(const l of STAIR_LANDINGS){
+      const cx=(l.minX+l.maxX)/2,cz=(l.minZ+l.maxZ)/2,w=l.maxX-l.minX,d=l.maxZ-l.minZ;
+      this.addWallBox(scene,'stair_landing_'+l.id,cx,l.y-0.13,cz,w,0.26,d,m.floorConcrete,false);
+      if(l.y>0.1){
+        for(const side of [-1,1])this.addWallBox(scene,'stair_landing_'+l.id+'_side_'+side,cx+side*w/2,l.y+0.56,cz,0.10,1.12,d,rail);
+        if(l.id.startsWith('mid'))this.addWallBox(scene,'stair_landing_'+l.id+'_end',cx,l.y+0.56,l.maxZ,w,1.12,0.10,rail);
+        // At the top floor only the inbound return flight is needed. Seal the unused lane.
+        if(l.id==='deck_3')this.addWallBox(scene,'stair_top_guard',-9.4,l.y+0.56,l.maxZ,2.5,1.12,0.10,rail);
+      }
     }
-
-    // Concrete stringers, sleek transparent glass balustrade panels & warm wood top handrails
-    const run = sc.startZ - sc.endZ;
-    const rise = sc.upperY - sc.groundY;
-    const diagLen = Math.hypot(run, rise);
-    const pitchAngle = Math.atan2(rise, run);
-    const midZ = (sc.startZ + sc.endZ) / 2;
-    const midY = (sc.groundY + sc.upperY) / 2;
-
-    for (const side of [-1, 1] as const) {
-      const rx = sc.centerX + side * (sc.width / 2 + 0.06);
-      const stringer = MeshBuilder.CreateBox(`stair_str_${side}`, { width: 0.14, height: 0.36, depth: diagLen + 0.2 }, scene);
-      stringer.position.set(rx, midY - 0.12, midZ);
-      stringer.rotation.x = pitchAngle;
-      stringer.material = stairConcreteMat;
-      stringer.freezeWorldMatrix();
-
-      // Clear tempered glass side balustrade matching reference staircase
-      const glassPanel = MeshBuilder.CreateBox(`stair_glass_${side}`, { width: 0.04, height: 0.96, depth: diagLen }, scene);
-      glassPanel.position.set(rx, midY + 0.52, midZ);
-      glassPanel.rotation.x = pitchAngle;
-      glassPanel.material = stairGlassMat;
-      glassPanel.freezeWorldMatrix();
-
-      // Warm dark wood top handrail capping the glass
-      const rail = MeshBuilder.CreateBox(`stair_rail_${side}`, { width: 0.085, height: 0.075, depth: diagLen + 0.15 }, scene);
-      rail.position.set(rx, midY + 1.0, midZ);
-      rail.rotation.x = pitchAngle;
-      rail.material = woodRailMat;
-      rail.freezeWorldMatrix();
-
-      this.colliders.push({
-        minX: rx - 0.12,
-        maxX: rx + 0.12,
-        minY: 1.15,
-        maxY: sc.upperY + 1.4,
-        minZ: sc.endZ,
-        maxZ: sc.startZ,
-      });
+    // Reinforced columns stay outside the actual stair lanes.
+    for(const x of [STAIR_BOUNDS.minX-0.1,STAIR_BOUNDS.maxX+0.1]){
+      this.addWallBox(scene,'stair_tower_col_'+x,x,7,STAIR_BOUNDS.maxZ,0.24,14,0.24,m.wallConcrete);
     }
-
-    // Illuminated sign at bottom of staircase guiding players to 2F
-    const stairTex = this.createSignTexture(scene, 'stair_sign_tex', 'STAIRS ↑ 2F', 'COURTYARD TERRACE', '#13171d', '#38bdf8');
-    const stairSignMat = new PBRMaterial('stair_sign_mat', scene);
-    stairSignMat.albedoTexture = stairTex;
-    stairSignMat.emissiveTexture = stairTex;
-    stairSignMat.emissiveColor = Color3.FromHexString('#e0f2fe').scale(0.5);
-    const stairSign = MeshBuilder.CreatePlane('stair_sign_plane', { width: 1.65, height: 0.42 }, scene);
-    stairSign.position.set(sc.centerX, 2.35, sc.startZ + 0.15);
-    stairSign.rotation.y = Math.PI;
-    stairSign.material = stairSignMat;
-    const signPost = MeshBuilder.CreateCylinder('stair_sign_post', { diameter: 0.07, height: 2.35 }, scene);
-    signPost.position.set(sc.centerX + sc.width / 2 + 0.15, 1.175, sc.startZ + 0.15);
-    signPost.material = steelMat;
+    for(const f of FLOORS){
+      const tex=this.createSignTexture(scene,'stair_sign_'+f.index,f.label+' · STAIRWELL','G / 2F / 3F / 4F','#13171d','#38bdf8');
+      const mat=new PBRMaterial('stair_signmat_'+f.index,scene);
+      mat.albedoTexture=tex;mat.emissiveTexture=tex;mat.emissiveColor=Color3.White().scale(0.5);
+      const sign=MeshBuilder.CreatePlane('stair_label_'+f.index,{width:2.1,height:0.4},scene);
+      sign.position.set(-8.2,f.y+2.7,-10.8);sign.rotation.y=Math.PI;sign.material=mat;
+      const light=new PointLight('stair_light_'+f.index,new Vector3(-8.1,f.y+2.7,-8.7),scene);
+      light.diffuse=Color3.FromHexString('#e6bc84'); light.intensity=0.8; light.range=7.5;
+      this.zoneLights.push({light,baseIntensity:0.8,flicker:true,indoor:false,phase:f.index});
+    }
   }
 
   private buildCampusSurroundings(scene: Scene): void {
@@ -1591,53 +1665,6 @@ export class CampusGameEngine {
     darkSteelMat.roughness = 0.38;
 
     this.customAssets.push(frameWoodMat, frameTrimMat, darkPlasticMat, lightOakMat, darkSteelMat);
-
-    // 1. VINTAGE LEADED STAINED-GLASS WINDOWS (user asset image_45359dfe.png)
-    const winTex = this.createCroppedTexture(
-      scene,
-      'asset_window_tex',
-      '/assets/aistudio/image_45359dfe.png',
-      { sx: 0.048, sy: 0.072, sw: 0.904, sh: 0.875 },
-      512,
-      512,
-      '#465463',
-    );
-    const winMat = new PBRMaterial('asset_window_mat', scene);
-    winMat.albedoTexture = winTex;
-    winMat.emissiveTexture = winTex;
-    winMat.emissiveColor = Color3.FromHexString('#7ea5cc').scale(0.32);
-    winMat.roughness = 0.18;
-    winMat.metallic = 0.12;
-    this.customAssets.push(winMat);
-
-    const windows: Array<{ x: number; y: number; z: number; w: number; h: number; rot: number; doubleSided?: boolean }> = [
-      // Courtyard South Entrance facade windows flanking main glass doors and lobby portraits
-      { x: -5.7, y: 2.05, z: -11.0, w: 1.75, h: 1.85, rot: 0, doubleSided: true },
-      { x: 5.7, y: 2.05, z: -11.0, w: 1.75, h: 1.85, rot: 0, doubleSided: true },
-      // West outer wall windows (Engineering Classroom & EE Lab)
-      { x: -30.92, y: 2.1, z: -6.0, w: 2.1, h: 2.0, rot: -Math.PI / 2 },
-      { x: -30.92, y: 2.1, z: 6.0, w: 2.1, h: 2.0, rot: -Math.PI / 2 },
-      // East outer wall windows (Computer Lab & Faculty)
-      { x: 30.92, y: 2.1, z: -6.0, w: 2.1, h: 2.0, rot: Math.PI / 2 },
-      { x: 30.92, y: 2.1, z: 5.0, w: 2.1, h: 2.0, rot: Math.PI / 2 },
-      // Library north window
-      { x: -10.2, y: 2.15, z: 22.72, w: 2.2, h: 2.1, rot: 0 },
-    ];
-    windows.forEach((w, idx) => {
-      const box = MeshBuilder.CreateBox(`stained_win_frame_${idx}`, { width: w.w + 0.16, height: w.h + 0.16, depth: 0.14 }, scene);
-      box.position.set(w.x, w.y, w.z);
-      box.rotation.y = w.rot;
-      box.material = frameWoodMat;
-      box.freezeWorldMatrix();
-      const sides = w.doubleSided ? [-1, 1] : [1];
-      for (const s of sides) {
-        const pane = MeshBuilder.CreatePlane(`stained_win_pane_${idx}_${s}`, { width: w.w, height: w.h }, scene);
-        pane.parent = box;
-        pane.position.z = s * (w.doubleSided ? 0.2 : 0.08);
-        pane.rotation.y = s > 0 ? 0 : Math.PI;
-        pane.material = winMat;
-      }
-    });
 
     // 2. BROKEN RETRO CRT TELEVISIONS (user asset image_57408484.png)
     const tvTex = this.createCroppedTexture(
@@ -1917,23 +1944,12 @@ export class CampusGameEngine {
   }
 
   public applyGraphicsSettings(next: GameSettings): void {
-    const presetChanged = next.graphics !== this.settings.graphics;
     this.settings = { ...next };
-    if (presetChanged) {
-      this.adaptiveScaleOffset = 0;
-      this.lowFpsTimer = 0;
-    }
-    const baseScale =
-      next.graphics === 'low'
-        ? 2.0
-        : next.graphics === 'medium'
-          ? 1.4
-          : next.graphics === 'high'
-            ? 1.0
-            : 0.85;
     if (this.engine) {
-      this.engine.setHardwareScalingLevel(Math.min(2.4, baseScale + this.adaptiveScaleOffset));
+      this.adaptiveScale = this.baseScale();
+      this.engine.setHardwareScalingLevel(this.adaptiveScale);
     }
+    if (this.flashlight) this.flashlight.shadowEnabled = Boolean(this.flashlightShadows) && (next.graphics === 'high' || next.graphics === 'ultra');
     if (this.camera) {
       this.camera.fov = (next.fov * Math.PI) / 180;
     }
@@ -1975,7 +1991,12 @@ export class CampusGameEngine {
   }
 
   public setMobileInput(partial: Partial<MobileInputState>): void {
-    Object.assign(this.mobileInput, partial);
+    if (this.inputBlocked || this.paused || !this.active) return;
+    if (typeof partial.crouch === 'boolean') this.crouching = partial.crouch;
+    const { lookDeltaX = 0, lookDeltaY = 0, ...rest } = partial;
+    Object.assign(this.mobileInput, rest);
+    this.mobileInput.lookDeltaX += lookDeltaX;
+    this.mobileInput.lookDeltaY += lookDeltaY;
   }
 
   public togglePerspective(): CameraPerspective {
@@ -2021,7 +2042,7 @@ export class CampusGameEngine {
     const zone = resolveZoneName(this.pos.x, this.pos.y, this.pos.z);
     const outdoor =
       mode === 'menu' || zone === 'Outdoor Courtyard' || zone === '2nd Floor Courtyard Terrace';
-    const monsterDistance = Math.hypot(this.monsterPos.x - this.pos.x, this.monsterPos.z - this.pos.z);
+    const monsterDistance = Vector3.Distance(this.monsterPos,this.pos);
     this.audio.setSceneState({
       mode,
       outdoor,
@@ -2037,6 +2058,10 @@ export class CampusGameEngine {
 
   public startSolo(difficulty: DifficultyLevel = 'normal'): void {
     this.isMenuOrbit = false;
+    this.unsubMp?.();
+    this.unsubMp = null;
+    this.multiplayer = null;
+    this.voice = null;
     this.isMultiplayer = false;
     this.difficulty = difficulty;
     this.active = true;
@@ -2061,6 +2086,8 @@ export class CampusGameEngine {
     this.active = true;
     this.paused = false;
     this.resetMatchState();
+    const me = initialRoom.players.find((p) => p.id === client.playerId);
+    if (me) this.pos.set(me.x, me.y, me.z);
     this.applyRoomSnapshot(initialRoom);
     this.audio.unlock();
     this.syncAudioState();
@@ -2069,6 +2096,10 @@ export class CampusGameEngine {
     this.unsubMp?.();
     this.unsubMp = client.onMessage((msg) => {
       if (msg.type === 'room:state' || msg.type === 'room:joined') {
+        if (msg.type === 'room:joined') {
+          const me = (msg.state as RoomSnapshot).players.find((p) => p.id === client.playerId);
+          if (me) { this.pos.set(me.x, me.y, me.z); this.yaw = me.yaw; this.pitch = me.pitch; }
+        }
         this.applyRoomSnapshot(msg.state as RoomSnapshot);
       } else if (msg.type === 'room:tick') {
         this.applyTickSnapshot(msg);
@@ -2083,9 +2114,15 @@ export class CampusGameEngine {
   }
 
   public returnToMenu(): void {
+    this.closeSurveillance();
     this.active = false;
     this.paused = false;
+    this.clearInput();
     this.isMenuOrbit = true;
+    this.isMultiplayer = false;
+    this.multiplayer = null;
+    this.voice = null;
+    this.selfRig?.root.setEnabled(false);
     this.activeNote = null;
     this.circuitPuzzleOpen = false;
     this.unsubMp?.();
@@ -2103,13 +2140,41 @@ export class CampusGameEngine {
 
   public setPaused(paused: boolean): void {
     this.paused = paused;
+    this.clearInput();
     if (paused && document.pointerLockElement === this.canvas) {
       document.exitPointerLock?.();
     }
     this.syncAudioState();
   }
 
+  public setInputBlocked(blocked: boolean): void {
+    this.inputBlocked = blocked;
+    if (blocked) {
+      this.closeSurveillance();
+      this.clearInput();
+      if (document.pointerLockElement === this.canvas) document.exitPointerLock?.();
+    }
+  }
+
+  private clearInput = (): void => {
+    this.keys.clear();
+    Object.assign(this.mobileInput, { moveX: 0, moveZ: 0, lookDeltaX: 0, lookDeltaY: 0, sprint: false, jumpQueued: false });
+    this.voice?.setPttHeld(false);
+  };
+
   private resetMatchState(): void {
+    this.closeSurveillance();
+    this.droneCharge=DRONE_SECONDS;this.cameraIndex=0;this.scanCooldown=0;
+    this.clearInput();
+    this.inputBlocked = false;
+    this.escaped = false;
+    this.escapeRetrySec = 0;
+    this.grounded = true;
+    this.attackCooldown = 0;
+    this.monsterTimer = 0;
+    this.monsterYaw = 0;
+    this.hudEmitTimer = 0.1;
+    this.audio.setPowerHum(false);
     this.pos.set(STATION_POSITIONS.playerSpawn.x, 0, STATION_POSITIONS.playerSpawn.z);
     this.velY = 0;
     this.yaw = 0;
@@ -2135,6 +2200,7 @@ export class CampusGameEngine {
     this.circuitPuzzleOpen = false;
     this.elapsedSec = 0;
     this.monsterPos.set(STATION_POSITIONS.wardenSpawn.x, 0, STATION_POSITIONS.wardenSpawn.z);
+    this.wardenRig?.root.position.copyFrom(this.monsterPos);
     this.monsterState = 'patrol';
     this.monsterWpIdx = 6;
     this.lastInvestigate = null;
@@ -2143,13 +2209,9 @@ export class CampusGameEngine {
     this.jumpscareShakeTimer = 0;
     this.wardenInSight = false;
     this.sightIntensity = 0;
-    this.elevatorY = ELEVATOR_CONFIG.groundY;
-    this.elevatorFloor = 0;
-    this.elevatorTargetFloor = 0;
-    this.elevatorState = 'idle';
-    this.elevatorDoorOpen = 1;
-    this.audio.setElevatorHum(false, true);
-    if (this.elevatorCab) this.elevatorCab.position.y = ELEVATOR_CONFIG.groundY;
+    this.lift=initialLift();
+    this.audio.setElevatorHum(false,true);
+    if(this.elevatorCab)this.elevatorCab.position.y=0;
     this.updateElevatorDoorsVisual();
 
     for (const d of this.doors.values()) {
@@ -2166,6 +2228,20 @@ export class CampusGameEngine {
   }
 
   private applyRoomSnapshot(state: RoomSnapshot): void {
+    if(state.lift) this.applyLift(state.lift);
+    const me = state.players.find((p) => p.id === this.multiplayer?.playerId);
+    if (me) {
+      const previousTools=this.inventory.filter(i=>i.type==='drone'||i.type==='scanner').map(i=>i.id);
+      this.inventory=this.inventory.filter(i=>i.type!=='drone'&&i.type!=='scanner');
+      for(const id of me.toolIds??[]){
+        const def=WORLD_ITEMS.find(i=>i.id===id);
+        if(def){this.inventory.push({id:def.id,type:def.type,name:def.name,description:def.description,count:1});if(!previousTools.includes(id)){this.audio.playPickup();this.callbacks.onEventToast('Collected '+def.name+'.');}}
+      }
+      this.health = me.health;
+      this.incapacitated = me.incapacitated || me.eliminated;
+      this.escaped = me.escaped;
+      if (me.escaped) this.clearInput();
+    }
     this.circuitSolved = state.circuitSolved;
     this.powerRestored = state.powerRestored;
     this.securityUnlocked = state.securityUnlocked;
@@ -2210,10 +2286,11 @@ export class CampusGameEngine {
         peer.rig.dispose();
         peer.spot.dispose();
         this.remotePeers.delete(id);
+        this.voice?.removePeer(id);
       }
     }
 
-    if (state.status === 'victory' || state.status === 'defeat') {
+    if (this.active && (state.status === 'victory' || state.status === 'defeat')) {
       this.active = false;
       this.callbacks.onGameEnd(state.status, {
         durationSec: state.elapsedSec,
@@ -2225,6 +2302,7 @@ export class CampusGameEngine {
   }
 
   private applyTickSnapshot(msg: Record<string, unknown>): void {
+    if(msg.lift) this.applyLift(msg.lift as LiftState);
     const monster = msg.monster as { x: number; y: number; z: number; yaw: number; state: MonsterAIState } | undefined;
     if (monster) {
       this.monsterPos.set(monster.x, monster.y, monster.z);
@@ -2235,7 +2313,12 @@ export class CampusGameEngine {
     const myId = this.multiplayer?.playerId;
     if (Array.isArray(players)) {
       for (const p of players) {
-        if (p.id === myId) continue;
+        if (p.id === myId) {
+          this.health = p.health;
+          this.incapacitated = p.incapacitated || p.eliminated;
+          this.escaped = p.escaped;
+          continue;
+        }
         const peer = this.remotePeers.get(p.id);
         if (peer) {
           peer.targetPos.set(p.x, p.y, p.z);
@@ -2271,12 +2354,15 @@ export class CampusGameEngine {
       };
       this.remotePeers.set(player.id, peer);
     } else {
-      peer.rig.updateAppearance(player.appearance);
+      if (JSON.stringify(peer.state.appearance) !== JSON.stringify(player.appearance)) peer.rig.updateAppearance(player.appearance);
+      peer.targetPos.set(player.x, player.y, player.z);
+      peer.targetYaw = player.yaw;
       peer.state = player;
     }
   }
 
   private bindInputEvents(): void {
+    window.addEventListener('blur', this.clearInput);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('mousemove', this.handleMouseMove);
@@ -2285,27 +2371,44 @@ export class CampusGameEngine {
 
   private handleCanvasClick = (): void => {
     this.audio.unlock();
-    if (this.active && !this.paused && !this.circuitPuzzleOpen && !this.activeNote) {
-      if (document.pointerLockElement !== this.canvas && !('ontouchstart' in window)) {
-        this.canvas.requestPointerLock?.();
+    if (this.active && !this.paused && !this.inputBlocked && !this.circuitPuzzleOpen && !this.activeNote) {
+      if (document.pointerLockElement !== this.canvas && matchMedia('(any-pointer: fine)').matches) {
+        try { void Promise.resolve(this.canvas.requestPointerLock?.()).catch(() => {}); } catch { /* unavailable in sandboxed frames */ }
       }
     }
   };
 
   private handleMouseMove = (e: MouseEvent): void => {
-    if (!this.active || this.paused || this.circuitPuzzleOpen || this.activeNote) return;
+    if (!this.active || this.paused || this.inputBlocked || this.circuitPuzzleOpen || this.activeNote) return;
     if (document.pointerLockElement !== this.canvas) return;
     const sens = 0.0022 * this.settings.mouseSensitivity;
+    if(this.surveillance==='cctv')return;
+    if(this.surveillance==='drone'){this.droneYaw+=e.movementX*sens;this.dronePitch=Math.max(-1.1,Math.min(1.1,this.dronePitch+e.movementY*sens));return;}
     this.yaw += e.movementX * sens;
     this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch + e.movementY * sens));
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
     const code = e.code;
+    if (!this.active || this.paused || this.inputBlocked || this.circuitPuzzleOpen || this.activeNote ||
+        (e.target instanceof HTMLElement && (e.target.matches('input, textarea, select, button') || e.target.isContentEditable))) return;
     this.keys.add(code);
-    if (!this.active || this.paused) return;
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) e.preventDefault();
+    if (code === 'KeyT') this.voice?.setPttHeld(true);
+    if (e.repeat || this.escaped || this.incapacitated) return;
 
-    if (code === 'KeyF') {
+    if(this.surveillance==='cctv'){
+      if(code==='KeyQ')this.selectCamera(this.cameraIndex-1);
+      if(code==='KeyE')this.selectCamera(this.cameraIndex+1);
+      if(code==='KeyR')this.closeSurveillance();
+      return;
+    }
+    if(this.surveillance==='drone'){if(code==='KeyR'||code==='KeyE')this.toggleDrone();return;}
+    if(code==='KeyR'){this.toggleDrone();return;}
+    if(code==='KeyG'){this.scanMotion();return;}
+    if (/^Digit[1-4]$/.test(code)) {
+      this.selectElevatorFloor((Number(code.slice(-1))-1) as FloorIndex);
+    } else if (code === 'KeyF') {
       this.toggleFlashlight();
     } else if (code === 'KeyV') {
       this.togglePerspective();
@@ -2313,7 +2416,7 @@ export class CampusGameEngine {
       this.triggerInteract();
     } else if (code === 'KeyC' || code === 'ControlLeft') {
       this.toggleCrouch();
-    } else if (code === 'Space' && this.grounded && !this.hidingSpotId) {
+    } else if (code === 'Space' && !this.liftLockedIn() && this.grounded && !this.hidingSpotId) {
       this.velY = 5.2;
       this.grounded = false;
     }
@@ -2321,9 +2424,11 @@ export class CampusGameEngine {
 
   private handleKeyUp = (e: KeyboardEvent): void => {
     this.keys.delete(e.code);
+    if (e.code === 'KeyT') this.voice?.setPttHeld(false);
   };
 
   private findNearestInteractable(): { prompt: string; action: () => void } | null {
+    if (this.escaped || this.incapacitated) return null;
     if (this.hidingSpotId) {
       return {
         prompt: '[E] Leave hiding spot',
@@ -2336,11 +2441,21 @@ export class CampusGameEngine {
       };
     }
 
+    if(this.surveillance==='cctv')return {prompt:'[E] Next camera · [R] Exit CCTV',action:()=>this.selectCamera(this.cameraIndex+1)};
+    if(this.surveillance==='drone')return {prompt:'[E / R] Recall drone',action:()=>this.toggleDrone()};
+    if(this.isPlayerInElevatorCab()){
+      return {prompt:this.lift.phase==='idle'?'[E] Next floor · 1–4 Select floor': 'Lift '+this.lift.phase+' · '+FLOORS[this.lift.target].label,action:()=>this.selectElevatorFloor(((this.lift.floor+1)%4) as FloorIndex)};
+    }
+    for(const f of FLOORS) if(nearLiftCall(this.pos,f.index)){
+      if(this.lift.phase!=='idle') return {prompt:'Lift busy · '+FLOORS[this.lift.target].label,action:()=>{}};
+      if(this.lift.floor!==f.index) return {prompt:'[E] Call lift to '+f.label,action:()=>this.requestElevatorMove(f.index,'call')};
+    }
+
     // 1. Collect items
     for (const item of WORLD_ITEMS) {
       const iv = this.items.get(item.id);
-      if (!iv || iv.collected) continue;
-      if (Math.hypot(this.pos.x - item.x, this.pos.z - item.z) < 2.2) {
+      if (!iv || iv.collected || (item.id === 'item_exit_key' && !this.securityUnlocked)) continue;
+      if (isNearFloorInteraction(this.pos, item, 2.2, 0.9)) {
         return {
           prompt: `[E] Pick up ${item.name}`,
           action: () => this.collectItem(item),
@@ -2348,15 +2463,17 @@ export class CampusGameEngine {
       }
     }
 
+    if(isNearGroundInteraction(this.pos,CCTV_CONSOLE,1.65))return {prompt:this.powerRestored?'[E] Inspect live CCTV cameras':'CCTV offline · Restore generator',action:()=>{if(this.powerRestored){this.surveillance='cctv';this.cameraIndex=0;this.clearInput();}else this.callbacks.onEventToast('Restore power to activate CCTV.');}};
+
     // 2. Doors
     for (const d of CAMPUS_DOORS) {
       const dv = this.doors.get(d.id);
       if (!dv) continue;
-      if (Math.hypot(this.pos.x - d.x, this.pos.z - d.z) < 2.6) {
+      if (isNearFloorInteraction(this.pos, d, 2.6)) {
         if (dv.locked) {
           if (d.isExit) {
             const hasKey = this.collectedItemIds.has('item_exit_key');
-            if (this.powerRestored && hasKey) {
+            if (canUnlockExit(this.collectedItemIds, this.powerRestored, this.switchesOn)) {
               return {
                 prompt: `[E] Unlock ${d.label}`,
                 action: () => this.toggleDoor(d.id),
@@ -2365,8 +2482,8 @@ export class CampusGameEngine {
             return {
               prompt: !this.powerRestored
                 ? `${d.label} (Requires Backup Power)`
-                : `${d.label} (Requires Emergency Exit Key)`,
-              action: () => this.callbacks.onEventToast('Restore campus power and retrieve the Exit Key from Security.'),
+                : !hasKey ? `${d.label} (Requires Emergency Exit Key)` : `${d.label} (Engage both wing breakers)`,
+              action: () => this.callbacks.onEventToast('Restore power, engage both wing breakers, and retrieve the Exit Key.'),
             };
           }
           if (d.requiresPower && !this.powerRestored) {
@@ -2385,7 +2502,7 @@ export class CampusGameEngine {
 
     // 3. Electrical Circuit Panel
     const cp = STATION_POSITIONS.circuitPanel;
-    if (Math.hypot(this.pos.x - cp.x, this.pos.z - cp.z) < 2.4 && !this.circuitSolved) {
+    if (isNearGroundInteraction(this.pos, cp, 2.4) && !this.circuitSolved) {
       return {
         prompt: '[E] Calibrate Electrical Circuit Panel',
         action: () => {
@@ -2397,17 +2514,16 @@ export class CampusGameEngine {
 
     // 4. Backup Generator
     const gen = STATION_POSITIONS.generator;
-    if (Math.hypot(this.pos.x - gen.x, this.pos.z - gen.z) < 2.8 && !this.powerRestored) {
-      const hasFuses =
-        this.collectedItemIds.has('item_fuse_1') && this.collectedItemIds.has('item_fuse_2');
+    if (isNearGroundInteraction(this.pos, gen, 2.8) && !this.powerRestored) {
+      const generatorReady = canRestorePower(this.collectedItemIds, this.circuitSolved);
       return {
         prompt:
-          hasFuses && this.circuitSolved
+          generatorReady
             ? '[E] Restart Backup Generator'
-            : 'Generator (Needs 2 Fuses + Balanced Circuit)',
+            : 'Generator (Needs 3 Cards, 2 Fuses & Circuit)',
         action: () => {
-          if (!hasFuses || !this.circuitSolved) {
-            this.callbacks.onEventToast('Collect both High-Voltage Fuses and balance the EE Lab circuit first.');
+          if (!generatorReady) {
+            this.callbacks.onEventToast('Find all 3 access cards, both fuses, and balance the EE Lab circuit first.');
             return;
           }
           this.powerRestored = true;
@@ -2427,7 +2543,7 @@ export class CampusGameEngine {
       ['breakerNorth', STATION_POSITIONS.breakerNorth],
       ['breakerEast', STATION_POSITIONS.breakerEast],
     ] as const) {
-      if (!this.switchesOn.has(id) && Math.hypot(this.pos.x - st.x, this.pos.z - st.z) < 2.2) {
+      if (!this.switchesOn.has(id) && isNearGroundInteraction(this.pos, st, 2.2)) {
         return {
           prompt: `[E] Engage ${st.label}`,
           action: () => {
@@ -2442,7 +2558,7 @@ export class CampusGameEngine {
 
     // 6. Hiding spots
     for (const h of HIDING_SPOTS) {
-      if (Math.hypot(this.pos.x - h.x, this.pos.z - h.z) < 2.1) {
+      if (isNearGroundInteraction(this.pos, h, 2.1)) {
         return {
           prompt: `[E] Hide inside ${h.label}`,
           action: () => {
@@ -2456,54 +2572,9 @@ export class CampusGameEngine {
       }
     }
 
-    // 7. Service Elevator Call Buttons & Interior Cab Controls (G <-> 2F)
-    const ec = ELEVATOR_CONFIG;
-    const inCab = this.isPlayerInElevatorCab();
-    if (inCab) {
-      if (this.elevatorState === 'idle') {
-        const destLabel = this.elevatorFloor === 0 ? '2F Courtyard Terrace' : 'Ground Floor Lobby';
-        return {
-          prompt: `[E] Ride Elevator to ${destLabel}`,
-          action: () => this.requestElevatorMove(this.elevatorFloor === 0 ? 1 : 0),
-        };
-      }
-      return {
-        prompt: this.elevatorState === 'moving' ? 'Elevator in motion…' : 'Elevator doors cycling…',
-        action: () => {},
-      };
-    }
-    const callFloors: Array<{ fl: 0 | 1; pos: { x: number; y: number; z: number } }> = [
-      { fl: 0, pos: ec.groundCallPos },
-      { fl: 1, pos: ec.upperCallPos },
-    ];
-    for (const cf of callFloors) {
-      if (Math.abs(this.pos.y - (cf.fl === 0 ? ec.groundY : ec.upperY)) < 1.3) {
-        if (Math.hypot(this.pos.x - cf.pos.x, this.pos.z - cf.pos.z) < 2.2) {
-          if (this.elevatorState === 'moving') {
-            return { prompt: 'Elevator moving… please wait', action: () => {} };
-          }
-          if (this.elevatorFloor === cf.fl) {
-            return {
-              prompt: '[E] Open Elevator Doors',
-              action: () => {
-                if (this.elevatorState === 'idle') {
-                  this.elevatorState = 'opening';
-                  this.audio.playElevatorDoor();
-                }
-              },
-            };
-          }
-          return {
-            prompt: `[E] Call Elevator to ${cf.fl === 0 ? 'Ground Floor (G)' : '2nd Floor (2F)'}`,
-            action: () => this.requestElevatorMove(cf.fl),
-          };
-        }
-      }
-    }
-
     // 8. Revive downed teammate in MP
     for (const peer of this.remotePeers.values()) {
-      if (peer.state.incapacitated && Math.hypot(this.pos.x - peer.state.x, this.pos.z - peer.state.z) < 2.4) {
+      if (peer.state.incapacitated && Math.abs(this.pos.y - peer.state.y) < 1.8 && Math.hypot(this.pos.x - peer.state.x, this.pos.z - peer.state.z) < 2.4) {
         return {
           prompt: `[E] Revive ${peer.state.name}`,
           action: () => this.multiplayer?.sendAction('revive', { targetId: peer.id }),
@@ -2519,6 +2590,7 @@ export class CampusGameEngine {
       this.activeNote = null;
       return;
     }
+    if (!this.active || this.paused || this.inputBlocked || this.circuitPuzzleOpen || this.escaped || this.incapacitated) return;
     const target = this.findNearestInteractable();
     target?.action();
   }
@@ -2526,6 +2598,7 @@ export class CampusGameEngine {
   private collectItem(def: (typeof WORLD_ITEMS)[number]): void {
     const iv = this.items.get(def.id);
     if (!iv || iv.collected) return;
+    if(this.isMultiplayer&&(def.type==='drone'||def.type==='scanner')){this.multiplayer?.sendAction('collect_item',{itemId:def.id});return;}
     iv.collected = true;
     iv.mesh.setEnabled(false);
     if (iv.light) iv.light.intensity = 0;
@@ -2534,6 +2607,7 @@ export class CampusGameEngine {
 
     if (def.type === 'battery') {
       this.battery = Math.min(100, this.battery + 55);
+      this.droneCharge=Math.min(DRONE_SECONDS,this.droneCharge+40);
       this.callbacks.onEventToast('Battery recharged +55%.');
     } else if (def.type === 'medkit') {
       this.health = Math.min(100, this.health + 50);
@@ -2564,8 +2638,9 @@ export class CampusGameEngine {
     const dv = this.doors.get(doorId);
     const def = CAMPUS_DOORS.find((d) => d.id === doorId);
     if (!dv || !def) return;
+    if(dv.open&&Math.abs(this.pos.y-def.y)<1.7&&Math.hypot(this.pos.x-def.x,this.pos.z-def.z)<0.7){this.callbacks.onEventToast('Step away from the doorway before closing.');return;}
     if (dv.locked) {
-      if (def.isExit && this.powerRestored && this.collectedItemIds.has('item_exit_key')) {
+      if (def.isExit && canUnlockExit(this.collectedItemIds, this.powerRestored, this.switchesOn)) {
         dv.locked = false;
         dv.open = true;
         this.exitUnlocked = true;
@@ -2610,170 +2685,63 @@ export class CampusGameEngine {
     ];
   }
 
-  private isPlayerInElevatorCab(): boolean {
-    const ec = ELEVATOR_CONFIG;
-    return (
-      Math.abs(this.pos.x - ec.centerX) <= ec.width / 2 - 0.12 &&
-      Math.abs(this.pos.z - ec.centerZ) <= ec.depth / 2 - 0.12 &&
-      Math.abs(this.pos.y - this.elevatorY) < 1.35
-    );
+  private isPlayerInElevatorCab():boolean {return inLiftCab(this.pos,this.lift.y);}
+  public selectElevatorFloor(target:FloorIndex):void {
+    if(!this.active||this.paused||this.incapacitated||this.escaped||!this.isPlayerInElevatorCab()||!isFloorIndex(target))return;
+    this.requestElevatorMove(target,'ride');
   }
-
-  private requestElevatorMove(targetFloor: 0 | 1): void {
-    if (this.elevatorState !== 'idle' && this.elevatorState !== 'opening') return;
-    if (this.elevatorFloor === targetFloor) {
-      this.elevatorState = 'opening';
-      this.audio.playElevatorDoor();
-      return;
-    }
-    this.elevatorTargetFloor = targetFloor;
-    this.elevatorState = 'closing';
-    this.audio.playClick();
-    this.audio.playElevatorDoor();
-    this.callbacks.onEventToast(
-      targetFloor === 1 ? 'Service lift ascending to 2nd Floor Terrace…' : 'Service lift descending to Ground Lobby…',
-    );
+  private requestElevatorMove(target:FloorIndex,mode:'call'|'ride'):void {
+    if(this.lift.phase!=='idle'||this.lift.floor===target)return;
+    if(this.isMultiplayer){this.multiplayer?.sendAction('elevator_'+mode,{floor:target});return;}
+    this.applyLift(requestLift(this.lift,target));
   }
-
-  private updateElevatorDoorsVisual(): void {
-    const ec = ELEVATOR_CONFIG;
-    const halfDW = ec.doorWidth / 2;
-    const slideOffset = this.elevatorDoorOpen * (halfDW * 0.9);
-    if (this.elevatorCabDoors) {
-      this.elevatorCabDoors.left.position.x = -halfDW / 2 - slideOffset;
-      this.elevatorCabDoors.right.position.x = halfDW / 2 + slideOffset;
+  private applyLift(next:LiftState):void {
+    const previous=this.lift;
+    const riding=this.isPlayerInElevatorCab();
+    this.lift=next;
+    if(riding&&next.y!==previous.y){this.pos.y=next.y;this.velY=0;this.grounded=true;}
+    if(this.elevatorCab)this.elevatorCab.position.y=next.y;
+    if(previous.phase!==next.phase){
+      if(next.phase==='closing'){this.audio.playClick();this.audio.playElevatorDoor();}
+      if(next.phase==='moving')this.audio.setElevatorHum(true,next.target>next.floor);
+      if(next.phase==='opening'){this.audio.setElevatorHum(false,true);this.audio.playElevatorChime();this.audio.playElevatorDoor();}
     }
-    for (const fl of [0, 1] as const) {
-      const ld = this.elevatorLandingDoors[fl];
-      if (!ld) continue;
-      const openAmt = this.elevatorFloor === fl && this.elevatorState !== 'moving' ? slideOffset : 0;
-      ld.left.position.x = ec.centerX - halfDW / 2 - openAmt;
-      ld.right.position.x = ec.centerX + halfDW / 2 + openAmt;
-    }
-    if (this.elevatorIndicatorMats.ground) {
-      this.elevatorIndicatorMats.ground.emissiveColor = Color3.FromHexString(
-        this.elevatorFloor === 0 ? '#22c55e' : '#f59e0b',
-      );
-    }
-    if (this.elevatorIndicatorMats.upper) {
-      this.elevatorIndicatorMats.upper.emissiveColor = Color3.FromHexString(
-        this.elevatorFloor === 1 ? '#22c55e' : '#f59e0b',
-      );
+    this.updateElevatorDoorsVisual();
+  }
+  private updateElevatorDoorsVisual():void {
+    const halfDW=LIFT.doorWidth/2, slide=this.lift.doorOpen*(halfDW+0.04);
+    if(this.elevatorCabDoors){this.elevatorCabDoors.left.position.x=-halfDW/2-slide;this.elevatorCabDoors.right.position.x=halfDW/2+slide;}
+    for(const f of FLOORS){
+      const ld=this.elevatorLandingDoors.get(f.index);
+      if(ld){const offset=f.index===this.lift.floor&&this.lift.phase!=='moving'?slide:0;ld.left.position.x=LIFT.centerX-halfDW/2-offset;ld.right.position.x=LIFT.centerX+halfDW/2+offset;}
+      const mat=this.elevatorIndicatorMats.get(f.index);
+      if(mat)mat.emissiveColor=Color3.FromHexString(this.lift.floor===f.index&&this.lift.phase!=='moving'?'#22c55e':'#f59e0b');
     }
   }
-
-  private updateElevator(dt: number): void {
-    const ec = ELEVATOR_CONFIG;
-    if (this.elevatorState === 'closing') {
-      this.elevatorDoorOpen = Math.max(0, this.elevatorDoorOpen - dt * 1.45);
-      if (this.elevatorDoorOpen <= 0.001) {
-        this.elevatorDoorOpen = 0;
-        this.elevatorState = 'moving';
-        this.elevatorMoveProgress = 0;
-        this.elevatorStartY = this.elevatorY;
-        this.audio.setElevatorHum(true, this.elevatorTargetFloor === 1);
-      }
-      this.updateElevatorDoorsVisual();
-    } else if (this.elevatorState === 'moving') {
-      const riding = this.isPlayerInElevatorCab();
-      const targetY = this.elevatorTargetFloor === 1 ? ec.upperY : ec.groundY;
-      this.elevatorMoveProgress = Math.min(1, this.elevatorMoveProgress + dt / 3.4);
-      const t = this.elevatorMoveProgress;
-      // Smooth ease-in-out curve
-      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
-      this.elevatorY = this.elevatorStartY + (targetY - this.elevatorStartY) * eased;
-      if (this.elevatorCab) {
-        this.elevatorCab.position.y = this.elevatorY;
-      }
-      if (riding) {
-        this.pos.y = this.elevatorY;
-        this.velY = 0;
-        this.grounded = true;
-      }
-      if (this.elevatorMoveProgress >= 1) {
-        this.elevatorY = targetY;
-        this.elevatorFloor = this.elevatorTargetFloor;
-        if (this.elevatorCab) this.elevatorCab.position.y = targetY;
-        if (riding) this.pos.y = targetY;
-        this.elevatorState = 'opening';
-        this.audio.setElevatorHum(false, true);
-        this.audio.playElevatorChime();
-        this.audio.playElevatorDoor();
-      }
-    } else if (this.elevatorState === 'opening') {
-      this.elevatorDoorOpen = Math.min(1, this.elevatorDoorOpen + dt * 1.35);
-      if (this.elevatorDoorOpen >= 0.999) {
-        this.elevatorDoorOpen = 1;
-        this.elevatorState = 'idle';
-      }
-      this.updateElevatorDoorsVisual();
-    }
-    if (this.elevatorCabLight && !this.settings.reducedFlashing) {
-      const flicker = this.elevatorState === 'moving' ? Math.sin(performance.now() * 0.03) > -0.75 : true;
-      this.elevatorCabLight.intensity = flicker ? 1.65 : 0.65;
-    }
+  private updateElevator(dt:number):void {
+    if(!this.active||this.paused||this.lift.phase==='idle')return;
+    if(this.isMultiplayer&&!this.multiplayer?.connected)return;
+    this.applyLift(advanceLift(this.lift,dt,!this.isMultiplayer&&inLiftThreshold(this.pos,this.lift.floor)));
   }
+  private getFloorHeightAt(x:number,z:number,currentY:number):number {return walkableHeight(x,z,currentY,this.lift.y);}
 
-  private getFloorHeightAt(x: number, z: number, currentY: number): number {
-    const ec = ELEVATOR_CONFIG;
-    const sc = STAIRCASE_CONFIG;
-    const tb = UPPER_TERRACE_BOUNDS;
-
-    // 1. Inside moving or docked elevator cab
-    if (
-      Math.abs(x - ec.centerX) <= ec.width / 2 - 0.08 &&
-      Math.abs(z - ec.centerZ) <= ec.depth / 2 - 0.08 &&
-      Math.abs(currentY - this.elevatorY) < 1.35
-    ) {
-      return this.elevatorY;
-    }
-
-    // 2. Top landing of West Courtyard Staircase (only when elevated near it)
-    if (
-      x >= sc.landingMinX &&
-      x <= sc.landingMaxX &&
-      z >= sc.landingMinZ &&
-      z <= sc.landingMaxZ &&
-      currentY >= 3.2
-    ) {
-      return sc.upperY;
-    }
-
-    // 3. Walkable West Courtyard Staircase slope
-    if (
-      x >= sc.centerX - sc.width / 2 - 0.12 &&
-      x <= sc.centerX + sc.width / 2 + 0.12 &&
-      z >= sc.endZ - 0.25 &&
-      z <= sc.startZ + 0.25
-    ) {
-      const t = Math.max(0, Math.min(1, (sc.startZ - z) / (sc.startZ - sc.endZ)));
-      const stairY = sc.groundY + t * (sc.upperY - sc.groundY);
-      if (Math.abs(stairY - currentY) <= 1.25) {
-        return stairY;
-      }
-    }
-
-    // 4. 2nd Floor Courtyard Terrace (only when on upper floor)
-    if (x >= tb.minX && x <= tb.maxX && z >= tb.minZ && z <= tb.maxZ && currentY >= 3.2) {
-      return tb.floorY;
-    }
-
-    return 0;
-  }
-
-  private collidesAt(nx: number, nz: number, radius = 0.36, footY = this.pos.y): boolean {
+  private collidesAt(nx: number, nz: number, radius = 0.36, footY = this.pos.y, height=1.65): boolean {
     for (const c of this.colliders) {
       // Respect vertical elevation so ground walls don't block 2F terrace & upper railings don't block ground
-      if (footY + 1.65 < c.minY || footY + 0.18 > c.maxY) continue;
+      if (footY + height < c.minY || footY + 0.18 > c.maxY) continue;
       if (c.doorId) {
         const dv = this.doors.get(c.doorId);
-        if (dv?.open) continue;
+        if(dv){
+          const def=CAMPUS_DOORS.find(d=>d.id===c.doorId);
+          if(def){const dx=nx-dv.pivot.position.x,dz=nz-dv.pivot.position.z,angle=dv.pivot.rotation.y;
+            const along=dx*Math.cos(angle)-dz*Math.sin(angle),across=dx*Math.sin(angle)+dz*Math.cos(angle);
+            if(along>-radius&&along<def.width+radius&&Math.abs(across)<radius+0.075)return true;
+            continue;
+          }
+        }
       }
       if (c.elevatorFloor !== undefined) {
-        const canPass =
-          this.elevatorFloor === c.elevatorFloor &&
-          this.elevatorState !== 'moving' &&
-          this.elevatorDoorOpen > 0.72;
+        const canPass = liftDoorPassable(this.lift,c.elevatorFloor);
         if (canPass) continue;
       }
       if (
@@ -2807,10 +2775,10 @@ export class CampusGameEngine {
         if (sy < c.minY || sy > c.maxY) continue;
         if (c.doorId) {
           const dv = this.doors.get(c.doorId);
-          if (dv?.open) continue;
+          if (dv?.open && Math.abs(dv.targetAngle-dv.pivot.rotation.y)<0.22) continue;
         }
         if (c.elevatorFloor !== undefined) {
-          const openHere = this.elevatorFloor === c.elevatorFloor && this.elevatorDoorOpen > 0.5;
+          const openHere = liftDoorPassable(this.lift,c.elevatorFloor);
           if (openHere) continue;
         }
         if (sx >= c.minX && sx <= c.maxX && sz >= c.minZ && sz <= c.maxZ) {
@@ -2822,7 +2790,7 @@ export class CampusGameEngine {
   }
 
   private checkWardenLineOfSight(dist: number): boolean {
-    if (dist > 28 || this.hidingSpotId || this.incapacitated) return false;
+    if (Math.abs(this.pos.y-this.monsterPos.y)>2.2 || dist > 28 || this.hidingSpotId || this.incapacitated) return false;
     const eyeY = this.pos.y + (this.crouching ? 1.05 : 1.62);
     if (this.segmentIntersectsCollider(this.pos.x, this.pos.z, this.monsterPos.x, this.monsterPos.z, eyeY)) {
       return false;
@@ -2837,20 +2805,22 @@ export class CampusGameEngine {
     return dot > 0.36;
   }
 
-  private stepSoloMonster(dt: number): void {
+  private stepSoloMonster(dt: number, moving: boolean): void {
     const mul = this.difficulty === 'nightmare' ? 1.38 : this.difficulty === 'hard' ? 1.18 : 1.0;
     const dx = this.pos.x - this.monsterPos.x;
     const dz = this.pos.z - this.monsterPos.z;
     const dist = Math.hypot(dx, dz);
     const hiding = Boolean(this.hidingSpotId);
     const sightRange = (this.flashlightOn ? 15.5 : 8.5) * mul;
-    const heardRange = this.sprinting ? 19 : !this.crouching ? 8.5 : 3;
+    const heardRange = this.sprinting ? 19 : moving ? (this.crouching ? 3 : 8.5) : 0;
+    const sameFloor = Math.abs(this.pos.y - this.monsterPos.y) < 2.2;
+    const visible = sameFloor && !this.segmentIntersectsCollider(this.monsterPos.x, this.monsterPos.z, this.pos.x, this.pos.z, this.pos.y + 1.2);
 
     let tx = this.monsterPos.x;
     let tz = this.monsterPos.z;
     let speed = 2.35 * mul;
 
-    if (!hiding && dist < sightRange) {
+    if (!hiding && visible && dist < sightRange) {
       this.monsterState = 'chase';
       this.lastInvestigate = { x: this.pos.x, z: this.pos.z };
       this.monsterTimer = 4.2;
@@ -2877,7 +2847,7 @@ export class CampusGameEngine {
         }
         this.callbacks.onEventToast('The Warden struck you! Break line of sight and hide.');
       }
-    } else if (!hiding && dist < heardRange) {
+    } else if (!hiding && sameFloor && dist < heardRange) {
       this.monsterState = 'investigate';
       this.lastInvestigate = { x: this.pos.x, z: this.pos.z };
       this.monsterTimer = 4.6;
@@ -3032,29 +3002,6 @@ export class CampusGameEngine {
       }
     }
 
-    // Gentle adaptive FPS scaling when enabled so low-end devices never freeze
-    if (this.settings.adaptiveQuality && this.active && !this.paused && this.engine && this.fpsSamples.length >= 12) {
-      const avgFps = this.fpsSamples.reduce((a, b) => a + b, 0) / this.fpsSamples.length;
-      if (avgFps < 26 && this.adaptiveScaleOffset < 0.75) {
-        this.lowFpsTimer += dt;
-        if (this.lowFpsTimer >= 2.5) {
-          this.lowFpsTimer = 0;
-          this.adaptiveScaleOffset = Math.min(0.75, this.adaptiveScaleOffset + 0.25);
-          const baseScale =
-            this.settings.graphics === 'low'
-              ? 2.0
-              : this.settings.graphics === 'medium'
-                ? 1.4
-                : this.settings.graphics === 'high'
-                  ? 1.0
-                  : 0.85;
-          this.engine.setHardwareScalingLevel(Math.min(2.4, baseScale + this.adaptiveScaleOffset));
-        }
-      } else {
-        this.lowFpsTimer = 0;
-      }
-    }
-
     // Update moving Service Elevator
     this.updateElevator(dt);
 
@@ -3131,12 +3078,12 @@ export class CampusGameEngine {
 
     // Track real FPS
     if (dt > 0.0001) {
-      this.fpsSamples.push(1 / dt);
+      this.fpsSamples.push(this.engine?.getFps() || 60);
       if (this.fpsSamples.length > 20) this.fpsSamples.shift();
     }
 
     if (this.isMenuOrbit && this.camera) {
-      this.orbitAngle += dt * 0.14;
+      if (!this.settings.reducedMotion) this.orbitAngle += dt * 0.14;
       const radius = 10.5;
       this.camera.position.set(Math.cos(this.orbitAngle) * radius, 3.2, Math.sin(this.orbitAngle) * radius);
       this.camera.setTarget(new Vector3(0, 1.4, 0));
@@ -3152,12 +3099,13 @@ export class CampusGameEngine {
     if (!this.active || this.paused) return;
 
     this.elapsedSec += dt;
+    this.scanCooldown=Math.max(0,this.scanCooldown-dt);
 
     // Touch look delta
     if (this.mobileInput.lookDeltaX !== 0 || this.mobileInput.lookDeltaY !== 0) {
       const tSens = 0.0042 * this.settings.touchSensitivity;
-      this.yaw += this.mobileInput.lookDeltaX * tSens;
-      this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch + this.mobileInput.lookDeltaY * tSens));
+      if(this.surveillance==='drone'){this.droneYaw+=this.mobileInput.lookDeltaX*tSens;this.dronePitch=Math.max(-1.1,Math.min(1.1,this.dronePitch+this.mobileInput.lookDeltaY*tSens));}
+      else if(!this.surveillance){this.yaw += this.mobileInput.lookDeltaX * tSens;this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch + this.mobileInput.lookDeltaY * tSens));}
       this.mobileInput.lookDeltaX = 0;
       this.mobileInput.lookDeltaY = 0;
     }
@@ -3177,8 +3125,7 @@ export class CampusGameEngine {
     }
 
     const wantsSprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.mobileInput.sprint;
-    this.crouching = this.mobileInput.crouch || this.crouching;
-    const moving = len > 0.08 && !this.hidingSpotId && !this.incapacitated && !this.circuitPuzzleOpen && !this.activeNote;
+    const moving = len > 0.08 && !this.surveillance && !this.liftLockedIn() && !this.inputBlocked && !this.escaped && !this.hidingSpotId && !this.incapacitated && !this.circuitPuzzleOpen && !this.activeNote;
     this.sprinting = moving && wantsSprint && this.stamina > 4 && !this.crouching;
 
     if (this.sprinting) this.stamina = Math.max(0, this.stamina - dt * 20);
@@ -3207,7 +3154,7 @@ export class CampusGameEngine {
     }
 
     // Jump, gravity & walkable staircase / 2F terrace / elevator floor height
-    if (this.mobileInput.jumpQueued && this.grounded && !this.hidingSpotId) {
+    if (this.mobileInput.jumpQueued && !this.surveillance && !this.liftLockedIn() && this.grounded && !this.hidingSpotId && !this.incapacitated && !this.escaped && !this.inputBlocked) {
       this.velY = 5.2;
       this.grounded = false;
     }
@@ -3243,11 +3190,12 @@ export class CampusGameEngine {
 
     // Solo AI vs remote monster interpolation
     if (!this.isMultiplayer) {
-      this.stepSoloMonster(dt);
+      this.stepSoloMonster(dt, moving);
+      if (!this.active) return;
     }
     const mdx = this.monsterPos.x - this.pos.x;
     const mdz = this.monsterPos.z - this.pos.z;
-    const monsterDist = Math.hypot(mdx, mdz);
+    const monsterDist = Math.hypot(mdx, mdz, this.monsterPos.y-this.pos.y);
     if (monsterDist < 12) this.sanity = Math.max(0, this.sanity - dt * 3.2);
     else if (this.flashlightOn || this.powerRestored) this.sanity = Math.min(100, this.sanity + dt * 1.4);
 
@@ -3309,21 +3257,27 @@ export class CampusGameEngine {
     }
 
     // Escape check
-    if (this.exitUnlocked && this.pos.z > 23.4) {
+    if (this.exitUnlocked && atEmergencyExit(this.pos) && !this.incapacitated && !this.escaped) {
       if (this.isMultiplayer) {
-        this.multiplayer?.sendAction('escape');
+        this.escapeRetrySec -= dt;
+        if (this.escapeRetrySec <= 0 && this.multiplayer?.connected) {
+          this.multiplayer.sendAction('escape');
+          this.escapeRetrySec = 0.75;
+        }
       } else {
         this.active = false;
         const objs = this.computeObjectives();
         this.callbacks.onGameEnd('victory', {
           durationSec: Math.round(this.elapsedSec),
-          objectivesCompleted: objs.filter((o) => o.completed).length,
+          objectivesCompleted: Math.min(objs.length, objs.filter((o) => o.completed).length + 1),
           totalObjectives: objs.length,
           playersCount: 1,
         });
         return;
       }
     }
+
+    if (!atEmergencyExit(this.pos)) this.escapeRetrySec = 0;
 
     // Position camera (first-person or third-person) with cinematic jumpscare shake & FOV punch
     if (this.camera) {
@@ -3388,12 +3342,16 @@ export class CampusGameEngine {
       }
     }
 
+    this.updateSurveillance(dt,inputX,inputZ);
+
     // Update Warden mesh
     if (this.wardenRig) {
+      const oldX=this.wardenRig.root.position.x,oldZ=this.wardenRig.root.position.z;
+      this.wardenRig.root.position.y+=(this.monsterPos.y-this.wardenRig.root.position.y)*Math.min(1,dt*9);
       this.wardenRig.root.position.x += (this.monsterPos.x - this.wardenRig.root.position.x) * Math.min(1, dt * 9);
       this.wardenRig.root.position.z += (this.monsterPos.z - this.wardenRig.root.position.z) * Math.min(1, dt * 9);
       this.wardenRig.root.rotation.y = this.monsterYaw;
-      this.wardenRig.animate(dt, this.monsterState);
+      this.wardenRig.animate(dt, this.monsterState, Math.hypot(this.wardenRig.root.position.x-oldX,this.wardenRig.root.position.z-oldZ)/Math.max(dt,0.001));
     }
 
     // Update remote connected classmates
@@ -3402,7 +3360,7 @@ export class CampusGameEngine {
       peer.rig.root.position.y += (peer.targetPos.y - peer.rig.root.position.y) * Math.min(1, dt * 10);
       peer.rig.root.position.z += (peer.targetPos.z - peer.rig.root.position.z) * Math.min(1, dt * 10);
       peer.rig.root.rotation.y = peer.targetYaw;
-      peer.rig.root.setEnabled(!peer.state.hiding && !peer.state.escaped);
+      peer.rig.root.setEnabled(!peer.state.hiding && !peer.state.escaped && !peer.state.eliminated);
       peer.rig.animate(dt, {
         moving: peer.state.moving,
         sprinting: peer.state.sprinting,
@@ -3468,6 +3426,11 @@ export class CampusGameEngine {
         hiding: Boolean(this.hidingSpotId),
         injured: this.health < 50,
         incapacitated: this.incapacitated,
+        lift: {floor:this.lift.floor,target:this.lift.target,phase:this.lift.phase,aboard:this.isPlayerInElevatorCab()},
+        floor:closestFloor(this.pos.y),
+        surveillance:this.surveillance?{mode:this.surveillance,cameraIndex:this.cameraIndex,droneBattery:Math.round(this.droneCharge/DRONE_SECONDS*100),droneDistance:Math.round(Math.hypot(this.dronePosition.x-this.pos.x,this.dronePosition.z-this.pos.z))}:undefined,
+        droneBattery:Math.round(this.droneCharge/DRONE_SECONDS*100),
+        scanSeconds:Math.ceil(this.scanCooldown),
         currentZone: resolveZoneName(this.pos.x, this.pos.y, this.pos.z),
         interactionPrompt: interact?.prompt ?? null,
         inventory: this.inventory,
@@ -3488,9 +3451,10 @@ export class CampusGameEngine {
     }
   }
 
-  public getPlayerMapPosition(): { x: number; z: number; yaw: number; monsterX: number; monsterZ: number } {
+  public getPlayerMapPosition(): { x: number; y: number; z: number; yaw: number; monsterX: number; monsterZ: number } {
     return {
       x: this.pos.x,
+      y: this.pos.y,
       z: this.pos.z,
       yaw: this.yaw,
       monsterX: this.monsterPos.x,
@@ -3502,6 +3466,8 @@ export class CampusGameEngine {
     this.disposed = true;
     this.unsubMp?.();
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('blur', this.clearInput);
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('mousemove', this.handleMouseMove);
@@ -3514,6 +3480,8 @@ export class CampusGameEngine {
       peer.spot.dispose();
     }
     this.remotePeers.clear();
+    this.flashlightShadows?.dispose();
+    this.flashlightShadows = null;
     this.sanityPipeline?.dispose();
     this.sanityPipeline = null;
     for (const asset of this.customAssets) {

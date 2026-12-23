@@ -83,6 +83,20 @@ export class ProximityVoiceManager {
       source.connect(this.analyser);
       this.micMuted = this.pushToTalk;
       this.applyTrackEnabled();
+      for (const [id, entry] of this.peers) {
+        for (const track of this.localStream.getAudioTracks()) {
+          const sender = entry.pc.getSenders().find(s => s.track?.kind === 'audio');
+          if (sender) await sender.replaceTrack(track);
+          else entry.pc.addTrack(track, this.localStream);
+        }
+        if (entry.pc.signalingState === 'stable') {
+          try {
+            const offer = await entry.pc.createOffer();
+            await entry.pc.setLocalDescription(offer);
+            this.client.sendSignal('rtc:offer', id, offer);
+          } catch { /* peer may have left */ }
+        }
+      }
       this.statusMessage = this.hasTurn
         ? 'Voice active (STUN + TURN relay)'
         : 'Voice active (STUN only — TURN not configured)';
@@ -180,9 +194,11 @@ export class ProximityVoiceManager {
     if (!this.localStream || peerId === this.client.playerId) return;
     if (this.peers.has(peerId)) return;
     const entry = this.ensurePeer(peerId);
-    const offer = await entry.pc.createOffer();
-    await entry.pc.setLocalDescription(offer);
-    this.client.sendSignal('rtc:offer', peerId, offer);
+    try {
+      const offer = await entry.pc.createOffer();
+      await entry.pc.setLocalDescription(offer);
+      this.client.sendSignal('rtc:offer', peerId, offer);
+    } catch { this.removePeer(peerId); }
   }
 
   private async handleSignal(
@@ -265,13 +281,27 @@ export class ProximityVoiceManager {
     this.statusMessage = 'Microphone off';
   }
 
-  public dispose(): void {
-    this.unsubSignal?.();
+  public removePeer(peerId: string): void {
+    const entry = this.peers.get(peerId);
+    if (!entry) return;
+    entry.pc.close();
+    entry.audioEl.srcObject = null;
+    this.peers.delete(peerId);
+  }
+
+  public resetRoom(): void {
     this.stopMicrophone();
+    this.micMuted = true;
+    this.pttHeld = false;
     for (const entry of this.peers.values()) {
       entry.pc.close();
       entry.audioEl.srcObject = null;
     }
     this.peers.clear();
+  }
+
+  public dispose(): void {
+    this.unsubSignal?.();
+    this.resetRoom();
   }
 }

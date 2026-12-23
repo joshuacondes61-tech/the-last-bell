@@ -174,7 +174,7 @@ export function SettingsModal({ settings, rendererType, onChange, onClose }: Set
               </label>
               <label className="flex items-center gap-2.5 cursor-pointer">
                 <input type="checkbox" checked={settings.pushToTalk} onChange={(e) => update('pushToTalk', e.target.checked)} className="accent-red-600" />
-                Push-to-Talk Voice Chat
+                Push-to-Talk (hold T on keyboard)
               </label>
               <label className="flex items-center gap-2.5 cursor-pointer">
                 <input type="checkbox" checked={settings.vibration} onChange={(e) => update('vibration', e.target.checked)} className="accent-red-600" />

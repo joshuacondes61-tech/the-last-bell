@@ -1,3 +1,4 @@
+import { BUILDING_BOUNDS, FLOORS, LIFT, LIFT_CALL_X, LIFT_CALL_Z, SHAFT_BOUNDS, STAIR_BOUNDS, UPPER_ROOMS, closestFloor, withinRect } from './buildingLayout.ts';
 import type { DoorDef, HidingSpotDef, RoomZoneDef, WorldItemDef } from './types';
 
 /**
@@ -8,7 +9,7 @@ import type { DoorDef, HidingSpotDef, RoomZoneDef, WorldItemDef } from './types'
  * security, restrooms, staircases, storage, and basement generator wings.
  */
 export const CAMPUS_ZONES: RoomZoneDef[] = [
-  // Central outdoor courtyard (wet reflective asphalt + rain + lightning): x[-11..11], z[-11..11]
+  // Central outdoor courtyard (wet reflective asphalt + rain + lightning)
   {
     id: 'courtyard',
     name: 'Outdoor Courtyard',
@@ -24,36 +25,7 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
     lightIntensity: 0.45,
     outdoor: true,
   },
-  // South Wing (z[-21..-11]): seamlessly tiled left-to-right across [-31..31] with zero overlap
-  {
-    id: 'restrooms',
-    name: 'Haunted Restrooms',
-    x: -27,
-    z: -16,
-    w: 8,
-    d: 10,
-    floorY: 0,
-    ceilingY: 3.6,
-    wallColor: '#313d3b',
-    floorType: 'tile',
-    lightColor: '#7eb2a8',
-    lightIntensity: 0.42,
-    flicker: true,
-  },
-  {
-    id: 'admin',
-    name: 'Administration Building',
-    x: -15.5,
-    z: -16,
-    w: 15,
-    d: 10,
-    floorY: 0,
-    ceilingY: 4.0,
-    wallColor: '#3c3a37',
-    floorType: 'wood',
-    lightColor: '#d9c3a3',
-    lightIntensity: 0.55,
-  },
+  // South Wing: Main Entrance & Administration
   {
     id: 'entrance',
     name: 'Main University Entrance',
@@ -70,11 +42,25 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
     flicker: true,
   },
   {
+    id: 'admin',
+    name: 'Administration Building',
+    x: -13.5,
+    z: -16,
+    w: 11,
+    d: 10,
+    floorY: 0,
+    ceilingY: 4.0,
+    wallColor: '#3c3a37',
+    floorType: 'wood',
+    lightColor: '#d9c3a3',
+    lightIntensity: 0.55,
+  },
+  {
     id: 'security',
     name: 'Security Office',
-    x: 20,
+    x: 20.1,
     z: -16,
-    w: 22,
+    w: 22.2,
     d: 10,
     floorY: 0,
     ceilingY: 3.8,
@@ -84,7 +70,7 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
     lightIntensity: 0.65,
     flicker: true,
   },
-  // West Wing (x[-31..-11], z[-11..11]): cleanly partitioned without coplanar overlaps
+  // West Wing: Engineering Classroom, Electrical Lab, Computer Lab, Haunted Restrooms
   {
     id: 'hall_west',
     name: 'West Academic Corridor',
@@ -129,7 +115,22 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
     lightIntensity: 0.68,
     flicker: true,
   },
-  // East Wing (x[11..31], z[-11..23]): seamlessly tiled with zero voids or overlaps
+  {
+    id: 'restrooms',
+    name: 'Haunted Restrooms',
+    x: -25.1,
+    z: -16,
+    w: 12.2,
+    d: 10,
+    floorY: 0,
+    ceilingY: 3.5,
+    wallColor: '#313d3b',
+    floorType: 'tile',
+    lightColor: '#7eb2a8',
+    lightIntensity: 0.42,
+    flicker: true,
+  },
+  // East Wing: Faculty Office, Computer Lab, Clinic, Canteen
   {
     id: 'hall_east',
     name: 'East Academic Corridor',
@@ -176,9 +177,9 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
   {
     id: 'clinic',
     name: 'University Clinic',
-    x: 24,
+    x: 24.6,
     z: 16.5,
-    w: 14,
+    w: 13.2,
     d: 13,
     floorY: 0,
     ceilingY: 3.6,
@@ -187,35 +188,7 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
     lightColor: '#bad6d1',
     lightIntensity: 0.65,
   },
-  // North Wing (z[11..23]): seamlessly tiled left-to-right across [-31..17]
-  {
-    id: 'storage',
-    name: 'Storage Room',
-    x: -25.75,
-    z: 17,
-    w: 10.5,
-    d: 12,
-    floorY: 0,
-    ceilingY: 3.5,
-    wallColor: '#33312e',
-    floorType: 'concrete',
-    lightColor: '#b39c76',
-    lightIntensity: 0.44,
-  },
-  {
-    id: 'hidden_passage',
-    name: 'Hidden Service Passage',
-    x: -18.75,
-    z: 17,
-    w: 3.5,
-    d: 12,
-    floorY: 0,
-    ceilingY: 3.2,
-    wallColor: '#282725',
-    floorType: 'concrete',
-    lightColor: '#8f6b54',
-    lightIntensity: 0.25,
-  },
+  // North Wing: Library, Canteen, Storage, Hidden Passage, Emergency Exit
   {
     id: 'library',
     name: 'University Library',
@@ -233,9 +206,9 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
   {
     id: 'canteen',
     name: 'Campus Canteen',
-    x: 7.75,
+    x: 8.25,
     z: 17,
-    w: 18.5,
+    w: 19.5,
     d: 12,
     floorY: 0,
     ceilingY: 4.0,
@@ -244,6 +217,20 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
     lightColor: '#c9bfa8',
     lightIntensity: 0.58,
     flicker: true,
+  },
+  {
+    id: 'storage',
+    name: 'Storage Room',
+    x: -25.1,
+    z: 17,
+    w: 12.2,
+    d: 12,
+    floorY: 0,
+    ceilingY: 3.5,
+    wallColor: '#33312e',
+    floorType: 'concrete',
+    lightColor: '#b39c76',
+    lightIntensity: 0.44,
   },
   {
     id: 'emergency_exit',
@@ -259,7 +246,22 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
     lightColor: '#cf5246',
     lightIntensity: 0.68,
   },
-  // Underground Basement & Generator Room (no overlapping ground-floor ceiling slabs)
+  // Hidden Service Passage linking Library -> Electrical Lab
+  {
+    id: 'hidden_passage',
+    name: 'Hidden Service Passage',
+    x: -18,
+    z: 17,
+    w: 2,
+    d: 12,
+    floorY: 0,
+    ceilingY: 3.0,
+    wallColor: '#282725',
+    floorType: 'concrete',
+    lightColor: '#8f6b54',
+    lightIntensity: 0.25,
+  },
+  // Underground Basement & Generator Room (accessible via West Staircase)
   {
     id: 'basement_stairs',
     name: 'Basement Stairwell',
@@ -268,7 +270,7 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
     w: 4.2,
     d: 6,
     floorY: -1.9,
-    ceilingY: -0.35,
+    ceilingY: 3.8,
     wallColor: '#2c2e30',
     floorType: 'concrete',
     lightColor: '#c79c63',
@@ -282,7 +284,7 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
     w: 14,
     d: 12,
     floorY: -3.8,
-    ceilingY: -0.35,
+    ceilingY: -0.2,
     wallColor: '#282d32',
     floorType: 'metal',
     lightColor: '#d9a452',
@@ -418,6 +420,10 @@ export const CAMPUS_DOORS: DoorDef[] = [
     isExit: true,
   },
 ];
+
+for (const r of UPPER_ROOMS) {
+  CAMPUS_DOORS.push({ id: 'door_'+r.id, label: r.name + ' Door', x: r.doorX, y:r.y, z:r.maxZ, width:1.65, height:2.45, rotationY:0, locked:false });
+}
 
 export const HIDING_SPOTS: HidingSpotDef[] = [
   { id: 'locker_eng_1', kind: 'locker', label: 'Steel Locker', x: -29.8, y: 0, z: -9.5, rotationY: Math.PI / 2, zone: 'Engineering Classroom' },
@@ -585,7 +591,7 @@ export const WORLD_ITEMS: WorldItemDef[] = [
     x: 0.4,
     y: 5.5,
     z: -13.2,
-    zone: '2nd Floor Courtyard Terrace',
+    zone: '2F Academic Terrace',
   },
   {
     id: 'item_note_2f',
@@ -594,52 +600,23 @@ export const WORLD_ITEMS: WorldItemDef[] = [
     description: 'Water-stained card pinned beside the upper shaft.',
     x: 2.2,
     y: 5.5,
-    z: -16.8,
-    zone: '2nd Floor Courtyard Terrace',
+    z: -14.7,
+    zone: '2F Academic Terrace',
     noteText:
-      'Service lift runs on an isolated emergency battery bank between Ground Lobby (G) and the 2nd Floor Terrace (2F). If the shaft doors jam during a power dip, take the West Courtyard Staircase back down—and never linger at the railing when lightning hits.',
+      'The service lift runs on an isolated emergency battery bank. G, 2F, 3F and 4F are all accessible. If the doors are busy, take the west switchback staircase. Keep the doorway clear and never cross a closed landing door.',
   },
 ];
 
-// Single-source-of-truth geometry for the working Service Elevator (Ground y=0 <-> 2F y=4.6)
-export const ELEVATOR_CONFIG = {
-  centerX: 6.0,
-  centerZ: -18.8,
-  width: 2.6,
-  depth: 2.4,
-  height: 2.9,
-  groundY: 0,
-  upperY: 4.6,
-  doorZ: -17.6, // faces North (+Z) into Entrance Lobby & 2F Terrace
-  doorWidth: 1.7,
-  doorHeight: 2.35,
-  groundCallPos: { x: 4.25, y: 1.25, z: -17.55 },
-  upperCallPos: { x: 4.25, y: 5.85, z: -17.55 },
-};
-
-// Single-source-of-truth geometry for the walkable West Courtyard Staircase (Ground y=0 <-> 2F y=4.6)
-export const STAIRCASE_CONFIG = {
-  centerX: -8.6,
-  width: 2.2,
-  startZ: 2.0, // bottom step at y = 0
-  endZ: -8.6, // top step meets landing at y = 4.6
-  groundY: 0,
-  upperY: 4.6,
-  steps: 20,
-  landingMinX: -10.8,
-  landingMaxX: -6.8,
-  landingMinZ: -11.0,
-  landingMaxZ: -8.6,
-};
-
-// Walkable 2nd Floor Courtyard Terrace bounds (open overlooking the stormy courtyard)
-export const UPPER_TERRACE_BOUNDS = {
-  minX: -10.8,
-  maxX: 10.8,
-  minZ: -20.8,
-  maxZ: -11.0,
-  floorY: 4.6,
-};
+// Upper-floor exploration supplies are real interactable items.
+WORLD_ITEMS.push(
+  {id:'item_drone',type:'drone',name:'Recon Drone',description:'Deploy with R. Fly using movement and look input; recall with R. 95 seconds of charge, 22m range.',x:24.0,y:0.9,z:-3.1,zone:'Computer Laboratory'},
+  {id:'item_scanner',type:'scanner',name:'Motion Scanner',description:'Press G to scan for the Warden within 28 meters. 12-second cooldown.',x:-22.5,y:0.9,z:3.5,zone:'Electrical Engineering Laboratory'},
+  { id:'item_bat_3f', type:'battery', name:'Lab Emergency Cell', description:'Restores 55% flashlight charge.', x:-7.4,y:10.1,z:-18.9,zone:'Physics Laboratory' },
+  { id:'item_med_4f', type:'medkit', name:'Archive First Aid Kit', description:'Restores up to 50 health.', x:-7.2,y:14.7,z:-18.8,zone:'Records Archive' },
+  { id:'item_note_4f', type:'note', name:'Last Bell Records', description:'An abandoned campus incident log.', x:0.7,y:14.7,z:-19,zone:'Observation Room',noteText:'The upper floors were evacuated first. The emergency key is still in the Security Office on the ground floor. If you hear the bell, take the stairs instead of waiting in the lift lobby.' }
+);
+export const ELEVATOR_CONFIG = { ...LIFT, groundY:0, upperY:FLOORS[1].y, groundCallPos:{x:LIFT_CALL_X,y:1.25,z:LIFT_CALL_Z},upperCallPos:{x:LIFT_CALL_X,y:5.85,z:LIFT_CALL_Z} };
+export const UPPER_TERRACE_BOUNDS = { ...BUILDING_BOUNDS,floorY:FLOORS[1].y };
 
 // Key interactable stations (generator, circuit puzzle panel, breaker switches)
 export const STATION_POSITIONS = {
@@ -675,66 +652,25 @@ export const PATROL_WAYPOINTS: Array<{ x: number; z: number; zone: string }> = [
   { x: 0, z: -8, zone: 'Outdoor Courtyard' },
 ];
 
-export function resolveZoneName(x: number, y: number, z: number): string {
-  if (y < -2.2) return 'Generator Room (Basement)';
-  const inShaft =
-    Math.abs(x - ELEVATOR_CONFIG.centerX) <= ELEVATOR_CONFIG.width / 2 + 0.1 &&
-    Math.abs(z - ELEVATOR_CONFIG.centerZ) <= ELEVATOR_CONFIG.depth / 2 + 0.1;
-  if (inShaft && y > 0.25) return 'Service Elevator (G ↔ 2F)';
-  if (y >= 2.2) {
-    if (
-      x >= STAIRCASE_CONFIG.centerX - STAIRCASE_CONFIG.width / 2 - 0.3 &&
-      x <= STAIRCASE_CONFIG.centerX + STAIRCASE_CONFIG.width / 2 + 0.3 &&
-      z > STAIRCASE_CONFIG.endZ &&
-      z <= STAIRCASE_CONFIG.startZ + 0.4
-    ) {
-      return 'West Courtyard Staircase';
-    }
-    return '2nd Floor Courtyard Terrace';
+export function resolveZoneName(x:number,y:number,z:number):string {
+  if(y < -2.2) return 'Generator Room (Basement)';
+  if(withinRect(x,z,SHAFT_BOUNDS)) return 'Service Elevator · '+FLOORS[closestFloor(y)].label;
+  if(withinRect(x,z,STAIR_BOUNDS) && y>0.25) return 'West Stairwell · '+FLOORS[closestFloor(y)].label;
+  if(y>=2.3 && withinRect(x,z,BUILDING_BOUNDS)) {
+    const f=FLOORS[closestFloor(y)];
+    const room=UPPER_ROOMS.find(r=>r.floor===f.index&&withinRect(x,z,r));
+    return f.label+' · '+(room?.name||f.name);
   }
-  if (
-    y > 0.3 &&
-    x >= STAIRCASE_CONFIG.centerX - STAIRCASE_CONFIG.width / 2 - 0.3 &&
-    x <= STAIRCASE_CONFIG.centerX + STAIRCASE_CONFIG.width / 2 + 0.3 &&
-    z > STAIRCASE_CONFIG.endZ &&
-    z <= STAIRCASE_CONFIG.startZ + 0.4
-  ) {
-    return 'West Courtyard Staircase';
-  }
-  for (const zone of CAMPUS_ZONES) {
-    if (zone.floorY < -0.5) continue;
-    const hw = zone.w / 2;
-    const hd = zone.d / 2;
-    if (x >= zone.x - hw && x <= zone.x + hw && z >= zone.z - hd && z <= zone.z + hd) {
-      return zone.name;
-    }
-  }
+  for(const zone of CAMPUS_ZONES){if(zone.floorY>=0&&Math.abs(x-zone.x)<=zone.w/2&&Math.abs(z-zone.z)<=zone.d/2)return zone.name;}
   return 'Campus Grounds';
 }
 
 export type FloorSurface = 'tile' | 'concrete' | 'wood' | 'asphalt' | 'metal';
 
-export function resolveFloorSurface(x: number, y: number, z: number): FloorSurface {
-  const inShaft =
-    Math.abs(x - ELEVATOR_CONFIG.centerX) <= ELEVATOR_CONFIG.width / 2 + 0.15 &&
-    Math.abs(z - ELEVATOR_CONFIG.centerZ) <= ELEVATOR_CONFIG.depth / 2 + 0.15;
-  if (inShaft) return 'metal';
-  const onStairs =
-    x >= STAIRCASE_CONFIG.centerX - STAIRCASE_CONFIG.width / 2 - 0.25 &&
-    x <= STAIRCASE_CONFIG.centerX + STAIRCASE_CONFIG.width / 2 + 0.25 &&
-    z >= STAIRCASE_CONFIG.endZ - 0.2 &&
-    z <= STAIRCASE_CONFIG.startZ + 0.2 &&
-    y > 0.12;
-  if (onStairs) return 'concrete';
-  if (y >= 3.2) return 'concrete';
-  if (y < -2.2) return 'metal';
-  for (const zone of CAMPUS_ZONES) {
-    if (zone.floorY < -0.5) continue;
-    const hw = zone.w / 2;
-    const hd = zone.d / 2;
-    if (x >= zone.x - hw && x <= zone.x + hw && z >= zone.z - hd && z <= zone.z + hd) {
-      return zone.floorType;
-    }
-  }
+export function resolveFloorSurface(x:number,y:number,z:number):FloorSurface {
+  if(withinRect(x,z,SHAFT_BOUNDS))return 'metal';
+  if(y>0.3 && (withinRect(x,z,STAIR_BOUNDS)||withinRect(x,z,BUILDING_BOUNDS)))return 'concrete';
+  if(y< -2.2)return 'metal';
+  for(const zone of CAMPUS_ZONES){if(zone.floorY>=0&&Math.abs(x-zone.x)<=zone.w/2&&Math.abs(z-zone.z)<=zone.d/2)return zone.floorType;}
   return 'concrete';
 }

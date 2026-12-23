@@ -111,3 +111,13 @@ html, body, #root {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Input capabilities, not the display width, determine touch controls. */
+.touch-controls { display: none; }
+@media (any-pointer: coarse) {
+  .touch-controls { display: block; }
+  .desktop-vitals { display: none !important; }
+}
+@media (any-pointer: fine) and (not (any-pointer: coarse)) {
+  .touch-vitals { display: none !important; }
+}

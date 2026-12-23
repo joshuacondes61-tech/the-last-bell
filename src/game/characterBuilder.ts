@@ -358,297 +358,129 @@ export function buildSurvivorRig(
 
 export interface WardenRig {
   root: TransformNode;
-  animate: (dt: number, state: string) => void;
-  dispose: () => void;
+  animate: (dt:number,state:string,travelSpeed?:number)=>void;
+  dispose:()=>void;
 }
 
-/**
- * Original supernatural entity: THE WARDEN.
- * Redesigned to match the uploaded hooded ghoul concept: tattered dark indigo-charcoal
- * hood and ragged cloak strips, long stringy black hair, scarred pale-ash face texture
- * with blazing crimson eyes and needle-fanged grin, cracked brass bell collar, and
- * reaching skeletal hands tipped with long curved black talons.
- */
-export function buildWardenRig(scene: Scene): WardenRig {
-  const root = new TransformNode('warden_root', scene);
-  const owned: Array<{ dispose: () => void }> = [];
-  const track = <T extends { dispose: () => void }>(item: T): T => {
-    owned.push(item);
-    return item;
+/** Original articulated 2.65m bell-keeper. Dark wool, oxidized bronze,
+ * scabbed mask, exposed skeletal legs and finger joints. No imported IP. */
+export function buildWardenRig(scene:Scene):WardenRig {
+  const root=new TransformNode('warden_root',scene);
+  const owned:Array<{dispose:()=>void}>=[];
+  const track=<T extends {dispose:()=>void}>(obj:T):T=>{owned.push(obj);return obj;};
+  const mat=(name:string,color:string,metal=0,rough=0.85)=>{
+    const m=track(new PBRMaterial('warden_'+name,scene));m.albedoColor=Color3.FromHexString(color);m.metallic=metal;m.roughness=rough;return m;
   };
-
-  const cloakMat = track(new PBRMaterial('warden_cloak_mat', scene));
-  cloakMat.albedoColor = Color3.FromHexString('#1e1924');
-  cloakMat.roughness = 0.94;
-  cloakMat.metallic = 0.04;
-  cloakMat.backFaceCulling = false;
-
-  const cloakTrimMat = track(new PBRMaterial('warden_cloak_trim', scene));
-  cloakTrimMat.albedoColor = Color3.FromHexString('#2b2130');
-  cloakTrimMat.roughness = 0.92;
-  cloakTrimMat.emissiveColor = Color3.FromHexString('#2a0d16');
-  cloakTrimMat.backFaceCulling = false;
-
-  const hairMat = track(new PBRMaterial('warden_hair_mat', scene));
-  hairMat.albedoColor = Color3.FromHexString('#0b0b0e');
-  hairMat.roughness = 0.65;
-  hairMat.metallic = 0.08;
-  hairMat.backFaceCulling = false;
-
-  const skinMat = track(new PBRMaterial('warden_skin_mat', scene));
-  skinMat.albedoColor = Color3.FromHexString('#8f8488');
-  skinMat.roughness = 0.78;
-  skinMat.metallic = 0.04;
-
-  const clawMat = track(new PBRMaterial('warden_claw_mat', scene));
-  clawMat.albedoColor = Color3.FromHexString('#140d10');
-  clawMat.emissiveColor = Color3.FromHexString('#3b0a0e');
-  clawMat.roughness = 0.25;
-  clawMat.metallic = 0.35;
-
-  const brassMat = track(new PBRMaterial('warden_brass', scene));
-  brassMat.albedoColor = Color3.FromHexString('#8f6e34');
-  brassMat.roughness = 0.42;
-  brassMat.metallic = 0.85;
-
-  const eyeMat = track(new PBRMaterial('warden_eyes', scene));
-  eyeMat.emissiveColor = Color3.FromHexString('#ff1e1e');
-  eyeMat.albedoColor = Color3.FromHexString('#ff4d4d');
-  eyeMat.roughness = 0.15;
-
-  // Cropped monster face texture matching the user's hooded ghoul design
-  const faceTex = track(new Texture('/assets/warden_face.jpg', scene, true, false));
-  const faceMat = track(new PBRMaterial('warden_face_tex_mat', scene));
-  faceMat.albedoTexture = faceTex;
-  faceMat.emissiveTexture = faceTex;
-  faceMat.emissiveColor = Color3.FromHexString('#c9b2b8').scale(0.55);
-  faceMat.roughness = 0.72;
-  faceMat.metallic = 0.04;
-
-  const torsoPivot = new TransformNode('warden_torso_pivot', scene);
-  torsoPivot.parent = root;
-  torsoPivot.position.y = 1.12;
-
-  // Draped tattered cloak core & hunched shoulders
-  const cloak = track(
-    MeshBuilder.CreateCylinder(
-      'warden_cloak',
-      { diameterTop: 0.56, diameterBottom: 1.08, height: 1.92, tessellation: 10 },
-      scene,
-    ),
-  );
-  cloak.parent = torsoPivot;
-  cloak.position.y = -0.06;
-  cloak.material = cloakMat;
-
-  // Ragged shredded robe strips around the lower hem
-  for (let i = 0; i < 6; i++) {
-    const angle = (i / 6) * Math.PI * 2;
-    const strip = track(
-      MeshBuilder.CreateBox(
-        `warden_tatter_${i}`,
-        { width: 0.28, height: 0.62 + (i % 2) * 0.22, depth: 0.04 },
-        scene,
-      ),
-    );
-    strip.parent = torsoPivot;
-    strip.position.set(Math.sin(angle) * 0.44, -0.78, Math.cos(angle) * 0.42);
-    strip.rotation.y = angle;
-    strip.rotation.x = 0.14;
-    strip.material = i % 2 === 0 ? cloakMat : cloakTrimMat;
-  }
-
-  // Hunched draped mantle across upper shoulders
-  const mantle = track(
-    MeshBuilder.CreateBox('warden_mantle', { width: 1.02, height: 0.36, depth: 0.52 }, scene),
-  );
-  mantle.parent = torsoPivot;
-  mantle.position.set(0, 0.76, -0.04);
-  mantle.rotation.x = 0.18;
-  mantle.material = cloakTrimMat;
-
-  // Signature cracked brass school bell collar tucked at chest
-  const bellCollar = track(
-    MeshBuilder.CreateCylinder(
-      'warden_bell',
-      { diameterTop: 0.14, diameterBottom: 0.28, height: 0.24, tessellation: 10 },
-      scene,
-    ),
-  );
-  bellCollar.parent = torsoPivot;
-  bellCollar.position.set(0, 0.66, 0.29);
-  bellCollar.rotation.x = 0.42;
-  bellCollar.material = brassMat;
-
-  // Head & tattered pointed hood
-  const headPivot = new TransformNode('warden_head', scene);
-  headPivot.parent = torsoPivot;
-  headPivot.position.set(0, 1.02, 0.16);
-
-  const skull = track(
-    MeshBuilder.CreateSphere(
-      'warden_skull',
-      { diameterX: 0.34, diameterY: 0.44, diameterZ: 0.34, segments: 10 },
-      scene,
-    ),
-  );
-  skull.parent = headPivot;
-  skull.material = skinMat;
-
-  // Front monster portrait face plate textured with the scarred fanged ghoul face
-  const facePlate = track(
-    MeshBuilder.CreatePlane('warden_face_plate', { width: 0.34, height: 0.39 }, scene),
-  );
-  facePlate.parent = headPivot;
-  facePlate.position.set(0, 0.0, 0.172);
-  facePlate.rotation.y = Math.PI;
-  facePlate.material = faceMat;
-
-  // Deep pointed tattered hood framing the face & trailing back
-  const hoodBack = track(
-    MeshBuilder.CreateCylinder(
-      'warden_hood_back',
-      { diameterTop: 0.08, diameterBottom: 0.64, height: 0.68, tessellation: 8 },
-      scene,
-    ),
-  );
-  hoodBack.parent = headPivot;
-  hoodBack.position.set(0, 0.16, -0.14);
-  hoodBack.rotation.x = -0.68;
-  hoodBack.material = cloakTrimMat;
-
-  const hoodCowl = track(
-    MeshBuilder.CreateBox('warden_hood_top', { width: 0.56, height: 0.12, depth: 0.46 }, scene),
-  );
-  hoodCowl.parent = headPivot;
-  hoodCowl.position.set(0, 0.24, 0.04);
-  hoodCowl.rotation.x = 0.18;
-  hoodCowl.material = cloakTrimMat;
-
-  for (const side of [-1, 1] as const) {
-    const hoodFlap = track(
-      MeshBuilder.CreateBox(
-        `warden_hood_flap_${side}`,
-        { width: 0.08, height: 0.54, depth: 0.34 },
-        scene,
-      ),
-    );
-    hoodFlap.parent = headPivot;
-    hoodFlap.position.set(side * 0.24, 0.02, 0.04);
-    hoodFlap.rotation.z = side * -0.18;
-    hoodFlap.material = cloakMat;
-
-    // Long stringy dark hair curtains hanging over shoulders
-    const hair = track(
-      MeshBuilder.CreateBox(
-        `warden_hair_${side}`,
-        { width: 0.09, height: 0.62, depth: 0.04 },
-        scene,
-      ),
-    );
-    hair.parent = headPivot;
-    hair.position.set(side * 0.175, -0.09, 0.145);
-    hair.rotation.z = side * -0.08;
-    hair.material = hairMat;
-  }
-
-  // Blazing glowing crimson eyes protruding slightly so they pierce darkness & fog
-  const lEye = track(MeshBuilder.CreateSphere('warden_l_eye', { diameter: 0.046, segments: 6 }, scene));
-  lEye.parent = headPivot;
-  lEye.position.set(-0.068, 0.06, 0.182);
-  lEye.material = eyeMat;
-
-  const rEye = track(MeshBuilder.CreateSphere('warden_r_eye', { diameter: 0.046, segments: 6 }, scene));
-  rEye.parent = headPivot;
-  rEye.position.set(0.068, 0.06, 0.182);
-  rEye.material = eyeMat;
-
-  // Build skeletal reaching arms with tattered sleeves & curved black talons
-  const buildArm = (side: -1 | 1): TransformNode => {
-    const pivot = new TransformNode(`warden_arm_${side}`, scene);
-    pivot.parent = torsoPivot;
-    pivot.position.set(side * 0.5, 0.72, 0.04);
-
-    const sleeve = track(
-      MeshBuilder.CreateCylinder(
-        `warden_sleeve_${side}`,
-        { diameterTop: 0.2, diameterBottom: 0.28, height: 0.72, tessellation: 8 },
-        scene,
-      ),
-    );
-    sleeve.parent = pivot;
-    sleeve.position.y = -0.32;
-    sleeve.material = cloakMat;
-
-    const forearm = track(
-      MeshBuilder.CreateCylinder(
-        `warden_fore_${side}`,
-        { diameterTop: 0.11, diameterBottom: 0.08, height: 0.62, tessellation: 7 },
-        scene,
-      ),
-    );
-    forearm.parent = pivot;
-    forearm.position.set(0, -0.78, 0.14);
-    forearm.rotation.x = -0.45;
-    forearm.material = skinMat;
-
-    const palm = track(
-      MeshBuilder.CreateBox(`warden_palm_${side}`, { width: 0.14, height: 0.15, depth: 0.08 }, scene),
-    );
-    palm.parent = forearm;
-    palm.position.set(0, -0.34, 0.02);
-    palm.material = skinMat;
-
-    // Four long curved black talon claws reaching menacingly outward
-    for (let f = 0; f < 4; f++) {
-      const fx = -0.054 + f * 0.036;
-      const claw = track(
-        MeshBuilder.CreateCylinder(
-          `warden_claw_${side}_${f}`,
-          { diameterTop: 0.028, diameterBottom: 0.005, height: 0.22 + (f === 1 || f === 2 ? 0.04 : 0), tessellation: 5 },
-          scene,
-        ),
-      );
-      claw.parent = palm;
-      claw.position.set(fx, -0.15, 0.055);
-      claw.rotation.x = -0.68;
-      claw.rotation.z = (f - 1.5) * -0.16;
-      claw.material = clawMat;
+  const wool=mat('soaked_wool','#34383a'),leather=mat('leather','#242729',0.05),skin=mat('ashen_skin','#8e8273',0.05,0.95);
+  const bone=mat('bone','#b1a58e',0.06),bronze=mat('oxidized_bronze','#847350',0.74,0.64),voidMat=mat('cavities','#08090b');
+  const hair=mat('tangled_hair','#18131b',0.08,0.72);
+  const eye=mat('ember','#ff682d',0.15,0.4);eye.emissiveColor=Color3.FromHexString('#c83f13');
+  const pivot=(name:string,parent:TransformNode,x:number,y:number,z:number)=>{
+    const n=new TransformNode('warden_'+name,scene);n.parent=parent;n.position.set(x,y,z);return n;
+  };
+  const ell=(name:string,parent:TransformNode,x:number,y:number,z:number,w:number,h:number,d:number,m:PBRMaterial)=>{
+    const n=track(MeshBuilder.CreateSphere('warden_'+name,{diameterX:w,diameterY:h,diameterZ:d,segments:16},scene));n.parent=parent;n.position.set(x,y,z);n.material=m;return n;
+  };
+  const cyl=(name:string,parent:TransformNode,x:number,y:number,z:number,top:number,bottom:number,height:number,m:PBRMaterial)=>{
+    const n=track(MeshBuilder.CreateCylinder('warden_'+name,{diameterTop:top,diameterBottom:bottom,height,tessellation:12},scene));n.parent=parent;n.position.set(x,y,z);n.material=m;return n;
+  };
+  const box=(name:string,parent:TransformNode,x:number,y:number,z:number,w:number,h:number,d:number,m:PBRMaterial)=>{
+    const n=track(MeshBuilder.CreateBox('warden_'+name,{width:w,height:h,depth:d},scene));n.parent=parent;n.position.set(x,y,z);n.material=m;return n;
+  };
+  const hips=pivot('hips',root,0,1.18,0);
+  ell('pelvis',hips,0,0,0,0.47,0.32,0.32,leather);
+  const torso=pivot('torso',hips,0,0.13,0);
+  ell('ribcage',torso,0,0.43,0.015,0.62,0.85,0.39,wool);
+  ell('chest',torso,0,0.65,0.045,0.78,0.54,0.42,wool);
+  for(const side of [-1,1]){
+    const lapel=box('lapel'+side,torso,side*0.13,0.52,0.22,0.12,0.69,0.055,leather);lapel.rotation.z=side*0.24;
+    ell('shoulder'+side,torso,side*0.38,0.66,0,0.42,0.35,0.43,wool);
+    for(let n=0;n<3;n++){
+      const rib=ell('rib_seam'+side+n,torso,side*0.18,0.34+n*0.1,0.205,0.21,0.035,0.04,bronze);rib.rotation.z=side*0.24;
     }
-
-    return pivot;
+  }
+  const buckle=box('belt',torso,0,0.075,0.19,0.39,0.09,0.07,leather);
+  box('belt_buckle',buckle,0,0,0.055,0.13,0.10,0.045,bronze);
+  for(let i=0;i<4;i++)ell('button'+i,torso,0,0.23+i*0.11,0.245,0.045,0.045,0.025,bronze);
+  const tails=[-1,1].map(side=>{
+    const node=pivot('coat_tail'+side,hips,side*0.17,0.02,-0.14);
+    const tail=cyl('torn_coat'+side,node,0,-0.42,-0.02,0.36,0.25,0.88,wool);tail.scaling.z=0.54;tail.rotation.z=side*0.1;
+    for(let i=0;i<3;i++){const tear=box('hem'+side+i,node,(i-1)*0.087,-0.85+i%2*0.05,0,0.085,0.16+i*0.04,0.045,wool);tear.rotation.z=(i-1)*0.25;}
+    return node;
+  });
+  cyl('neck',torso,0,0.91,0.02,0.16,0.23,0.32,skin);
+  const bell=cyl('school_bell',torso,0,0.79,0.28,0.15,0.32,0.28,bronze);bell.rotation.x=0.3;
+  ell('bell_clapper',bell,0,-0.16,0,0.12,0.15,0.12,bronze);
+  const head=pivot('head',torso,0,1.04,0.085);
+  ell('skull',head,0,0.13,0,0.39,0.49,0.36,skin);
+  ell('hood_back',head,0,0.16,-0.10,0.48,0.57,0.37,wool);
+  ell('jaw',head,0,-0.08,0.13,0.27,0.21,0.18,bone);
+  ell('mouth',head,0,-0.035,0.213,0.21,0.105,0.04,voidMat);
+  for(let i=0;i<7;i++){const x=(i-3)*0.027;box('teeth_top'+i,head,x,-0.007,0.239,0.021,0.036,0.02,bone);box('teeth_bottom'+i,head,x,-0.077,0.23,0.018,0.028,0.02,bone);}
+  ell('nasal_void',head,0,0.075,0.178,0.078,0.12,0.033,voidMat);
+  for(const side of [-1,1]){
+    const socket=ell('socket'+side,head,side*0.10,0.16,0.158,0.145,0.12,0.075,voidMat);socket.rotation.z=side*0.27;
+    ell('eye'+side,head,side*0.10,0.16,0.208,0.038,0.044,0.026,eye);
+    const brow=ell('brow'+side,head,side*0.10,0.229,0.174,0.19,0.056,0.06,bone);brow.rotation.z=side*0.26;
+    const cheek=ell('cheek'+side,head,side*0.135,0.041,0.168,0.10,0.16,0.10,skin);cheek.rotation.z=side*0.31;
+  }
+  const hood=cyl('hood_peak',head,0,0.37,-0.09,0.07,0.52,0.50,wool);hood.rotation.x=-0.24;
+  for(const side of [-1,1]){
+    const flap=ell('hood_fold'+side,head,side*0.20,0.11,0.025,0.115,0.60,0.29,wool);flap.rotation.z=side*0.13;
+    for(let i=0;i<5;i++){
+      const strand=cyl('hair_strand'+side+i,head,side*(0.15+i*0.019),-0.12-i*0.038,0.145-i*0.012,0.028,0.009,0.44+i*0.039,hair);strand.rotation.z=side*(0.1+i*0.04);
+    }
+  }
+  const arms=[-1,1].map(side=>{
+    const shoulder=pivot('shoulder_joint'+side,torso,side*0.41,0.70,0);
+    shoulder.rotation.z=side*0.14;
+    cyl('upper_sleeve'+side,shoulder,0,-0.28,0,0.24,0.16,0.62,wool);
+    const elbow=pivot('elbow'+side,shoulder,0,-0.58,0);ell('elbow_bone'+side,elbow,0,0,0,0.16,0.16,0.16,leather);
+    cyl('forearm'+side,elbow,0,-0.24,0,0.15,0.088,0.5,skin);
+    const hand=pivot('hand'+side,elbow,0,-0.52,0);
+    ell('palm'+side,hand,0,-0.065,0,0.16,0.23,0.10,skin);
+    for(let i=0;i<4;i++){
+      const finger=pivot('finger'+side+i,hand,(i-1.5)*0.045,-0.15,0.015);finger.rotation.z=(i-1.5)*0.12;
+      cyl('finger_base'+side+i,finger,0,-0.075,0,0.036,0.025,0.15,skin);
+      const claw=cyl('claw'+side+i,finger,0,-0.19,0.026,0.026,0.006,0.10,bone);claw.rotation.x=-0.22;
+    }
+    return {shoulder,elbow,hand};
+  });
+  const legs=[-1,1].map(side=>{
+    const hip=pivot('hip'+side,hips,side*0.145,-0.05,0);
+    cyl('thigh'+side,hip,0,-0.265,0,0.23,0.14,0.54,leather);
+    const knee=pivot('knee'+side,hip,0,-0.55,0);
+    ell('kneecap'+side,knee,0,0,0.025,0.17,0.16,0.17,leather);
+    cyl('shin'+side,knee,0,-0.24,0,0.16,0.115,0.49,wool);
+    const foot=pivot('ankle'+side,knee,0,-0.48,0);
+    ell('boot'+side,foot,0,-0.045,0.09,0.22,0.19,0.39,leather);
+    box('sole'+side,foot,0,-0.103,0.09,0.19,0.055,0.33,voidMat);
+    return {hip,knee,foot};
+  });
+  let phase=0,blend=0;
+  const animate=(dt:number,state:string,travelSpeed?:number)=>{
+    const chase=state==='chase',speed=travelSpeed??(chase?4.2:2.2);
+    const target=Math.min(1,speed/0.9);blend+=(target-blend)*Math.min(1,dt*10);
+    phase+=dt*Math.max(1.8,speed*3.25);
+    const stride=chase?0.88:0.48;
+    hips.position.y=1.18+Math.abs(Math.sin(phase))*0.045*blend;
+    hips.rotation.z=Math.sin(phase)*0.045*blend;
+    torso.rotation.x=(chase?0.25:0.10)+(Math.sin(phase*2)*0.035*blend);
+    torso.rotation.y=Math.sin(phase)*0.09*blend;
+    for(let i=0;i<2;i++){
+      const sin=Math.sin(phase+i*Math.PI),lift=Math.max(0,-sin);
+      legs[i].hip.rotation.x=sin*stride*blend;
+      legs[i].knee.rotation.x=-lift*(chase?0.8:0.49)*blend;
+      legs[i].foot.rotation.x=-legs[i].hip.rotation.x*0.55-legs[i].knee.rotation.x*0.55;
+      arms[i].shoulder.rotation.x=(chase?-0.55:0.04)-sin*(chase?0.62:0.43)*blend;
+      arms[i].elbow.rotation.x=-(chase?0.5:0.14)-Math.max(0,sin)*0.19*blend;
+      arms[i].hand.rotation.x=0.08+sin*0.15*blend;
+      tails[i].rotation.x=-0.10+sin*0.19*blend;
+    }
+    head.rotation.z=Math.sin(phase*0.38)*0.10;
+    head.rotation.y=Math.sin(phase*0.22)*0.14;
+    bell.rotation.z=Math.sin(phase)*0.24*blend;
+    eye.emissiveColor=Color3.FromHexString(chase?'#ff4921':'#b1431a');
   };
-
-  const lArmPivot = buildArm(-1);
-  const rArmPivot = buildArm(1);
-
-  let t = 0;
-  const animate = (dt: number, state: string) => {
-    const chasing = state === 'chase';
-    t += dt * (chasing ? 8.0 : 2.8);
-    torsoPivot.rotation.x = chasing ? 0.34 : 0.14 + Math.sin(t * 0.6) * 0.05;
-    torsoPivot.position.y = 1.12 + Math.abs(Math.sin(t)) * (chasing ? 0.1 : 0.035);
-    // Outstretched lunging talon pose when hunting/chasing
-    lArmPivot.rotation.x = chasing ? -1.18 + Math.sin(t) * 0.28 : -0.35 + Math.sin(t) * 0.22;
-    rArmPivot.rotation.x = chasing ? -1.12 - Math.sin(t) * 0.28 : -0.35 - Math.sin(t) * 0.22;
-    lArmPivot.rotation.z = chasing ? -0.12 : -0.06;
-    rArmPivot.rotation.z = chasing ? 0.12 : 0.06;
-    headPivot.rotation.z = Math.sin(t * 0.45) * (chasing ? 0.18 : 0.1);
-    bellCollar.rotation.z = Math.sin(t * 1.4) * (chasing ? 0.28 : 0.08);
-    eyeMat.emissiveColor = chasing
-      ? Color3.FromHexString('#ff1414')
-      : Color3.FromHexString('#b91c1c');
-    faceMat.emissiveColor = chasing
-      ? Color3.FromHexString('#d6a8b0').scale(0.82)
-      : Color3.FromHexString('#b8a5aa').scale(0.45);
-  };
-
-  return {
-    root,
-    animate,
-    dispose: () => {
-      for (const item of owned) item.dispose();
-      root.dispose();
-    },
-  };
+  return {root,animate,dispose:()=>{for(const item of owned)item.dispose();root.dispose();}};
 }
