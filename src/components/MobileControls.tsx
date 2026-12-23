@@ -1,13 +1,12 @@
 import { useRef, useState, type PointerEvent } from 'react';
-import { Backpack, Flashlight, Hand, Mic, MicOff } from 'lucide-react';
+import { Flashlight, Hand, Mic, MicOff } from 'lucide-react';
 import type { MobileInputState } from '../game/GameEngine';
 
 interface MobileControlsProps {
   onInput: (partial: Partial<MobileInputState>) => void;
   onInteract: () => void;
   onFlashlight: () => void;
-  onToggleInventory: () => void;
-  onToggleMic: () => void;
+  onToggleMic?: () => void;
   flashlightOn: boolean;
   micMuted: boolean;
   crouching: boolean;
@@ -22,7 +21,6 @@ export function MobileControls({
   onInput,
   onInteract,
   onFlashlight,
-  onToggleInventory,
   onToggleMic,
   flashlightOn,
   micMuted,
@@ -30,7 +28,7 @@ export function MobileControls({
 }: MobileControlsProps) {
   const stickOrigin = useRef<{ x: number; y: number; id: number } | null>(null);
   const lookLast = useRef<{ x: number; y: number; id: number } | null>(null);
-  const [knob, setKnob] = useState({ x: 0, y: 0 });
+  const knob = useRef<HTMLDivElement>(null);
   const [sprinting, setSprinting] = useState(false);
 
   const onStickStart = (e: PointerEvent<HTMLDivElement>) => {
@@ -51,14 +49,14 @@ export function MobileControls({
     const angle = Math.atan2(dy, dx);
     const kx = Math.cos(angle) * clamped;
     const ky = Math.sin(angle) * clamped;
-    setKnob({ x: kx, y: ky });
+    if (knob.current) knob.current.style.transform = `translate3d(${kx}px,${ky}px,0)`;
     onInput({ moveX: kx / maxR, moveZ: -ky / maxR });
   };
 
   const onStickEnd = (e: PointerEvent<HTMLDivElement>) => {
     if (stickOrigin.current?.id !== e.pointerId) return;
     stickOrigin.current = null;
-    setKnob({ x: 0, y: 0 });
+    if (knob.current) knob.current.style.transform = 'none';
     onInput({ moveX: 0, moveZ: 0 });
   };
 
@@ -104,27 +102,19 @@ export function MobileControls({
       >
         <div
           className="w-12 h-12 rounded-full bg-white/25 border border-white/40"
-          style={{ transform: `translate(${knob.x}px, ${knob.y}px)` }}
+          ref={knob}
         />
       </div>
 
       {/* Right thumb action cluster */}
       <div className="mobile-actions absolute right-5 bottom-5 flex items-end gap-2.5 pointer-events-auto touch-none">
-        <button
-          onClick={() => onToggleMic()}
+        {onToggleMic && <button
+          onClick={onToggleMic}
           className="w-12 h-12 rounded-full bg-black/55 border border-white/20 flex items-center justify-center text-stone-100"
           aria-label="Toggle microphone"
         >
           {micMuted ? <MicOff className="w-5 h-5 text-red-400" /> : <Mic className="w-5 h-5 text-emerald-400" />}
-        </button>
-
-        <button
-          onClick={() => onToggleInventory()}
-          className="w-12 h-12 rounded-full bg-black/55 border border-white/20 flex items-center justify-center text-stone-100"
-          aria-label="Inventory"
-        >
-          <Backpack className="w-5 h-5" />
-        </button>
+        </button>}
 
         <div className="flex flex-col gap-2">
           <div className="flex gap-2">

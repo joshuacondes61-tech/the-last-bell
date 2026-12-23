@@ -36,7 +36,7 @@ export function CircuitPuzzleModal({ onSolve, onClose }: CircuitPuzzleModalProps
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="w-full max-w-lg bg-[#111318] border border-white/10 shadow-2xl p-6">
+      <div className="w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto touch-pan-y bg-[#111318] border border-white/10 shadow-2xl p-6">
         <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-4">
           <div>
             <p className="text-xs text-stone-400 tracking-wide">Electrical Engineering Laboratory</p>

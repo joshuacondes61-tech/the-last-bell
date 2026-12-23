@@ -1,0 +1,148 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {tsImport} from 'tsx/esm/api';
+import {CAMPUS_DOORS,WORLD_ITEMS,STATION_POSITIONS} from '../src/game/campusLayout.ts';
+import {FLOORS} from '../src/game/buildingLayout.ts';
+import {CAMERA_FEEDS} from '../src/game/surveillance.ts';
+import {blocked,WardenNavigator,segmentHitsBox} from '../src/game/navigation.ts';
+
+test('walls and closed doors stop chase, thin barriers stop sight, and an open door permits a detour',()=>{
+  const state=new Map(), nav=new WardenNavigator();
+  const w={x:15,z:-4},goal={x:20,z:-4};
+  assert.ok(segmentHitsBox(0,0,.2,0,{minX:.01,maxX:.02,minZ:-1,maxZ:1}));
+  assert.ok(blocked({x:16.8,z:-6},{x:17.2,z:-6},state));
+  for(let i=0;i<60;i++)nav.move(w,goal,.2,.05,state);
+  assert.ok(w.x<17);
+  state.set('door_comp_lab',{open:true});
+  for(let i=0;i<100;i++){
+    const before={...w};
+    nav.move(w,goal,.2,.05,state);
+    assert.equal(blocked(before,w,state),false);
+  }
+  assert.ok(Math.hypot(w.x-goal.x,w.z-goal.z)<.3, JSON.stringify(w));
+});
+
+test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and reset',async t=>{
+  const {CampusGameEngine,DEFAULT_SETTINGS,NullEngine,Scene,FreeCamera,Vector3,PBRMaterial,batchStaticArchitecture}=await tsImport('./performanceHarness.ts',import.meta.url);
+  const engine=new NullEngine(),scene=new Scene(engine);
+  const game=new CampusGameEngine({focus(){}},DEFAULT_SETTINGS,{},null,{onEventToast(){},onGameEnd(){},onHudUpdate(){}});
+  const context=new Proxy({}, {get:()=>()=>{}});
+  const old={OffscreenCanvas:globalThis.OffscreenCanvas,Image:globalThis.Image};
+  globalThis.OffscreenCanvas=class { constructor(width,height){Object.assign(this,{width,height});}getContext(){return context} };
+  globalThis.Image=class {};
+  t.after(()=>{scene.dispose();engine.dispose();Object.assign(globalThis,old);});
+  game.scene=scene;game.engine=engine;game.camera=new FreeCamera('cam',Vector3.Zero(),scene);
+  game.materials=new Proxy({}, {get:(o,k)=>o[k]??=new PBRMaterial(String(k),scene)});
+  game.audio=new Proxy({}, {get:()=>()=>{}});
+  game.buildCampusGeometry(scene);
+  const fixed=scene.meshes.filter(m=>m.isWorldMatrixFrozen&&!m.parent&&!m.getChildren().length);
+  const batches=batchStaticArchitecture(fixed);
+  assert.ok(batches.length<fixed.length/2);
+  game.active=true;game.isMenuOrbit=false;game.isMultiplayer=true;
+  const walk=(x,z)=>{
+    const count=Math.ceil(Math.hypot(x-game.pos.x,z-game.pos.z)/.15);
+    for(let i=count;i>0;i--){
+      game.setMobileInput({moveX:(x-game.pos.x)/i/.195,moveZ:(z-game.pos.z)/i/.195});
+      game.update(.05);
+    }
+    game.setMobileInput({moveX:0,moveZ:0});
+    for(let i=0;i<6;i++)game.update(.05);
+    assert.ok(Math.hypot(game.pos.x-x,game.pos.z-z)<.1,'blocked '+game.pos.asArray()+' going to '+[x,z]);
+  };
+  await t.test('climb and descend the assembled west stairwell with the real player controller',()=>{
+    game.pos.set(-9.4,0,-10);
+    for(let f=1;f<=3;f++){
+      walk(-9.4,-2.7);walk(-6.7,-2.7);walk(-6.7,-10.1);walk(-6.7,-12.1);
+      assert.ok(Math.abs(game.pos.y-FLOORS[f].y)<.01);
+      if(f<3){walk(-9.4,-12.1);walk(-9.4,-10);}
+    }
+    for(let f=2;f>=0;f--){
+      walk(-6.7,-2.7);walk(-9.4,-2.7);walk(-9.4,-10.1);
+      assert.ok(Math.abs(game.pos.y-FLOORS[f].y)<.01);
+      if(f>0)walk(-6.7,-10.1);
+    }
+  });
+  await t.test('lift boarding, every level and disembarking',()=>{
+    game.pos.set(5.8,0,-16);walk(5.8,-18.8);
+    game.isMultiplayer=false;
+    for(const f of [1,2,3,0]){
+      game.selectElevatorFloor(f);
+      for(let j=0;j<180;j++)game.updateElevator(.05);
+      assert.equal(game.lift.phase,'idle');assert.equal(game.pos.y,FLOORS[f].y);
+      game.isMultiplayer=true;walk(5.8,-16);walk(5.8,-18.8);game.isMultiplayer=false;
+    }
+  });
+  await t.test('every doorway passes when open and seals when closed',()=>{
+    for(const d of CAMPUS_DOORS){
+      const dv=game.doors.get(d.id);
+      assert.equal(game.collidesAt(d.x,d.z,.36,d.y),true,d.id);
+      dv.open=true;dv.pivot.rotation.y=dv.targetAngle=d.rotationY+Math.PI*.48;
+      assert.equal(game.collidesAt(d.x,d.z,.36,d.y),false,d.id);
+    }
+    game.resetMatchState();
+    for(const d of CAMPUS_DOORS)assert.ok(game.collidesAt(d.x,d.z,.36,d.y),d.id);
+  });
+  await t.test('all pickups have a usable free approach, including scanner next to battery',()=>{
+    game.securityUnlocked=true;
+    for(const it of WORLD_ITEMS){
+      let found=false;
+      for(let i=0;i<32;i++){
+        game.pos.set(it.x+Math.sin(i*Math.PI/16)*1.35,it.y-.9,it.z+Math.cos(i*Math.PI/16)*1.35);
+        if(!game.collidesAt(game.pos.x,game.pos.z)&&game.findNearestInteractable()?.prompt.includes(it.name)){found=true;break;}
+      }
+      assert.ok(found,it.id);
+    }
+  });
+  await t.test('solo mission interactions unlock power, CCTV, breakers, key, and exit in order',()=>{
+    game.isMultiplayer=false;game.resetMatchState();
+    const oldDocument=globalThis.document;
+    globalThis.document={pointerLockElement:null};
+    try{
+      const pickup=id=>{
+        const it=WORLD_ITEMS.find(i=>i.id===id);
+        for(let i=0;i<32;i++){
+          game.pos.set(it.x+Math.sin(i*Math.PI/16)*1.35,it.y-.9,it.z+Math.cos(i*Math.PI/16)*1.35);
+          if(!game.collidesAt(game.pos.x,game.pos.z)&&game.findNearestInteractable()?.prompt.includes(it.name)){
+            game.triggerInteract();break;
+          }
+        }
+        assert.ok(game.collectedItemIds.has(id),id);
+      };
+      for(const id of ['item_card_eng','item_card_lab','item_card_admin','item_fuse_1','item_fuse_2'])pickup(id);
+      const use=(key,offset)=>{
+        const p=STATION_POSITIONS[key];
+        game.pos.set(p.x,0,p.z+offset);
+        assert.ok(!game.collidesAt(game.pos.x,game.pos.z),key);
+        game.triggerInteract();
+      };
+      use('circuitPanel',-1);assert.ok(game.circuitPuzzleOpen);game.setCircuitSolved();
+      use('generator',-1);assert.ok(game.powerRestored);
+      game.toggleDoor('door_emergency_exit');assert.equal(game.exitUnlocked,false);
+      game.pos.set(19.6,0,-14.6);game.triggerInteract();assert.equal(game.surveillance,'cctv');game.exitSurveillance();
+      use('breakerNorth',-1);use('breakerEast',-1);assert.equal(game.switchesOn.size,2);
+      pickup('item_exit_key');
+      game.pos.set(0,0,21.5);game.triggerInteract();assert.ok(game.exitUnlocked);
+    }finally{globalThis.document=oldDocument;game.resetMatchState();}
+  });
+  await t.test('third-person view stops at walls and CCTV lens clears its own housing',()=>{
+    game.pos.set(0,0,-20.6);game.yaw=0;
+    assert.ok(game.cameraDistance()<.6);
+    game.surveillance='cctv';
+    for(const [i,f] of CAMERA_FEEDS.entries()){
+      game.cameraIndex=i;game.updateSurveillance(.05);
+      assert.ok(Vector3.Distance(game.camera.position,new Vector3(f.x,f.y,f.z))>.28);
+    }
+    game.exitSurveillance();
+    assert.equal(game.surveillanceLight.isEnabled(),false);
+  });
+  await t.test('flight on an upper landing keeps the body still and recalls cleanly',()=>{
+    game.active=true;game.isMultiplayer=true;game.pos.set(0,9.2,-14);game.inventory=[{type:'drone'}];
+    game.toggleDrone();assert.equal(game.surveillance,'drone');
+    const oldZ=game.dronePosition.z;
+    game.setMobileInput({moveZ:1,droneLift:1});
+    for(let i=0;i<6;i++)game.update(.05);
+    assert.ok(game.dronePosition.z>oldZ+.9);
+    assert.deepEqual(game.pos.asArray(),[0,9.2,-14]);
+    game.exitSurveillance();assert.equal(game.mobileInput.moveZ,0);
+  });
+});

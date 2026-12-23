@@ -1,3 +1,5 @@
+import { GROUND_WALLS } from './groundPlan';
+import { WardenNavigator, segmentHitsBox } from './navigation';
 import {
   Color3,
   Color4,
@@ -144,6 +146,9 @@ export class CampusGameEngine {
   private zoneLights: Array<{ light: PointLight; baseIntensity: number; flicker: boolean; indoor: boolean; phase: number }> = [];
   private exitBeaconLight: PointLight | null = null;
   private colliders: BoxCollider[] = [];
+  private collisionGrid = new Map<number,BoxCollider[]>();
+  private indexedCount = -1;
+  private readonly emptyCell: BoxCollider[] = [];
   private doors = new Map<string, DoorVisual>();
   private items = new Map<string, ItemVisual>();
   private remotePeers = new Map<string, RemotePeerVisual>();
@@ -243,6 +248,8 @@ export class CampusGameEngine {
   private monsterYaw = 0;
   private monsterState: MonsterAIState = 'patrol';
   private monsterWpIdx = 6;
+  private navigator = new WardenNavigator();
+  private dragPointer: { id:number; x:number; y:number } | null = null;
   private monsterTimer = 0;
   private lastInvestigate: { x: number; z: number } | null = null;
   private attackCooldown = 0;
@@ -432,8 +439,14 @@ export class CampusGameEngine {
     this.applyGraphicsSettings(this.settings);
     this.bindInputEvents();
 
+    let lastMenuFrame = 0;
     engine.runRenderLoop(() => {
-      if (this.disposed) return;
+      if (this.disposed || document.hidden || this.paused || (!this.active && !this.isMenuOrbit)) return;
+      if (this.mobileDevice && this.isMenuOrbit) {
+        const now=performance.now();
+        if(now-lastMenuFrame<65)return;
+        lastMenuFrame=now;
+      }
       const frameTime = Math.max(0, engine.getDeltaTime() / 1000);
       const dt = Math.min(0.12, frameTime);
       this.updateAdaptiveQuality(Math.min(0.25, frameTime), engine.getFps());
@@ -473,7 +486,9 @@ export class CampusGameEngine {
     if (this.qualityTimer < 2) return;
     this.qualityTimer = 0;
     if (!Number.isFinite(fps) || fps <= 0) return;
-    const limit = Math.max(this.baseScale(), this.mobileDevice || this.emergencyQuality ? 4 : 2.5);
+    // Stop downscaling once the short side reaches roughly 144 pixels.
+    const shortSide=Math.min(this.canvas.clientWidth || 800,this.canvas.clientHeight || 450);
+    const limit = Math.max(this.baseScale(), this.mobileDevice || this.emergencyQuality ? Math.min(4,shortSide/144) : 2.5);
     const next = fps < 25 ? Math.min(limit, this.adaptiveScale + (fps < 18 ? 0.5 : 0.25))
       : fps > 52 ? Math.max(this.baseScale(), this.adaptiveScale - 0.125) : this.adaptiveScale;
     if (next !== this.adaptiveScale) {
@@ -484,7 +499,7 @@ export class CampusGameEngine {
 
   private handleResize = (): void => {
     if (!this.engine) return;
-    this.adaptiveScale = Math.max(this.baseScale(), this.adaptiveScale);
+    this.adaptiveScale = this.baseScale();
     this.engine.setHardwareScalingLevel(this.adaptiveScale);
     this.engine.resize();
   };
@@ -859,7 +874,7 @@ export class CampusGameEngine {
     this.dronePosition.set(launch.x,launch.y,launch.z);
     this.droneYaw=this.yaw;this.dronePitch=0.06;
     this.droneSpeed=0;this.droneStatus='Hovering';this.droneLightOn=true;
-    this.surveillance='drone';this.clearInput();this.droneVisual?.setEnabled(true);this.focusViewport();
+    this.surveillance='drone';this.clearInput();this.droneVisual?.setEnabled(false);this.focusViewport();
     this.callbacks.onEventToast('Drone airborne.');
   }
   public toggleDroneLight():void {if(this.surveillance==='drone')this.droneLightOn=!this.droneLightOn;}
@@ -880,6 +895,8 @@ export class CampusGameEngine {
     let eye:Vector3,target:Vector3;
     if(this.surveillance==='cctv'){
       const f=CAMERA_FEEDS[this.cameraIndex];eye=new Vector3(f.x,f.y,f.z);target=new Vector3(f.targetX,f.targetY,f.targetZ);
+      // Place the feed beyond the camera housing and glowing lens.
+      eye.addInPlace(target.subtract(eye).normalize().scale(0.31));
     }else{
       this.droneCharge=Math.max(0,this.droneCharge-dt);
       if(this.droneCharge===0){this.closeSurveillance();this.callbacks.onEventToast('Drone battery depleted.');return;}
@@ -896,9 +913,7 @@ export class CampusGameEngine {
       const p=this.dronePosition;
       const dir=new Vector3(Math.sin(this.droneYaw)*Math.cos(this.dronePitch),-Math.sin(this.dronePitch),Math.cos(this.droneYaw)*Math.cos(this.dronePitch));
       // Hide the locally piloted body from its own nose camera to eliminate prop clipping.
-      eye=p.add(dir.scale(0.28));target=eye.add(dir);
-      if(this.droneVisual){this.droneVisual.position.copyFrom(p);this.droneVisual.rotation.y=this.droneYaw;for(const mesh of this.droneVisual.getChildMeshes())mesh.isVisible=false;}
-      for(const rotor of this.droneRotors)rotor.rotation.y+=dt*44;
+      eye=p.clone();target=eye.add(dir);
     }
     this.camera.position.copyFrom(eye);this.camera.setTarget(target);this.camera.fov=1.33;
     this.camera.minZ=this.surveillance==='drone'?0.06:0.22;
@@ -974,6 +989,10 @@ export class CampusGameEngine {
     height: number,
     fallbackHex = '#1f2329',
   ): DynamicTexture {
+    if(this.liteMode()){
+      width=Math.max(1,Math.floor(width/2));
+      height=Math.max(1,Math.floor(height/2));
+    }
     const tex = new DynamicTexture(name, { width, height }, scene, true);
     const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
     ctx.fillStyle = fallbackHex;
@@ -1062,34 +1081,9 @@ export class CampusGameEngine {
 
   private buildGroundArchitecture(scene:Scene):void {
     const m=this.materials!;
-    const door=(id:string):WallOpening=>{
-      const d=CAMPUS_DOORS.find(v=>v.id===id)!;
-      return {center:Math.abs(Math.cos(d.rotationY))>0.5?d.x:d.z,width:d.width+0.12,bottom:d.y,top:d.y+d.height+0.06,kind:'door'};
-    };
-    const win=(center:number,width=2.1):WallOpening=>({center,width,bottom:1.12,top:3.12,kind:'window'});
-    const arch=(center:number,width:number):WallOpening=>({center,width,bottom:0,top:3.25,kind:'arch'});
-    const wall=(id:string,axis:'x'|'z',fixed:number,a:number,b:number,openings:WallOpening[]=[],mat=m.wallHall,h=4.4)=>this.buildApertureWall(scene,id,axis,fixed,a,b,0,h,mat,openings);
-    wall('wall_outer_west','z',-31.2,-21.4,23.2,[win(-16),win(-6),win(6),win(17)],m.wallConcrete);
-    wall('wall_outer_east','z',31.2,-21.4,23.2,[win(-6),win(5),win(15)],m.wallConcrete);
-    wall('wall_outer_south','x',-21.2,-31.4,31.4,[win(-25),win(-15),win(-4),win(4),win(16),win(26)],m.wallConcrete);
-    wall('wall_outer_north','x',23,-31.4,31.4,[win(-24),win(-10,2.6),door('door_emergency_exit'),win(9,2.6),win(24)],m.wallConcrete);
-    wall('exit_alc_left','z',-5.2,23,31.2,[],m.wallConcrete);
-    wall('exit_alc_right','z',5.2,23,31.2,[],m.wallConcrete);
-    wall('exit_alc_back','x',31,-5.4,5.4,[],m.wallConcrete);
-    wall('court_s_facade','x',-11,-11,9,[win(-5.7,1.8),door('door_entrance_court'),win(5.7,1.8)]);
-    wall('security_north','x',-11,9,31.2,[win(16,2.4),win(26,2.4)],m.wallLab);
-    wall('admin_partition','z',-8,-21.2,-11,[door('door_admin')],m.wallWood);
-    wall('security_partition','z',9,-21.2,-11,[door('door_security')],m.wallLab);
-    wall('restroom_partition','z',-19,-21.2,-11,[door('door_restrooms')]);
-    // Close classroom walls except precisely sized doorway cutouts.
-    wall('west_corridor_partition','z',-17,-11,13,[door('door_eng_class'),door('door_ee_lab')]);
-    wall('east_corridor_partition','z',17,-11,10,[door('door_comp_lab'),door('door_faculty')]);
-    wall('clinic_partition','z',18,10,23,[door('door_clinic')]);
-    wall('storage_partition','z',-19,13,23,[door('door_storage')]);
-    wall('cross_eng_ee','x',-1,-31.2,-17,[],m.wallLab);
-    wall('cross_comp_fac','x',-0.5,17,31.2,[],m.wallLab);
-    wall('cross_fac_clinic','x',10,18,31.2,[],m.wallHall);
-    wall('north_court_arcade','x',11,-17,17,[arch(-10,3.8),arch(0,4.2),arch(10,3.8)],m.wallHall,3.8);
+    for (const w of GROUND_WALLS) {
+      this.buildApertureWall(scene,w.id,w.axis,w.fixed,w.a,w.b,0,w.h,m[w.mat],w.openings);
+    }
     // Columns keep the open courtyard circulation readable.
     for(const pz of [-8,0,8])for(const x of [-11,11])this.addWallBox(scene,'arcade_column_'+x+'_'+pz,x,2,pz,0.55,4,0.55,m.wallConcrete);
   }
@@ -1895,6 +1889,12 @@ export class CampusGameEngine {
         cBackLeg.position.set(cx, 0.41, -0.68);
         cBackLeg.material = darkSteelMat;
       }
+      // Flatten only this stationary furniture group before architecture batching.
+      for(const part of setNode.getChildMeshes()){
+        part.setParent(null);
+        part.freezeWorldMatrix();
+      }
+      setNode.dispose();
     };
     const chairSpots = [
       { x: -27.2, z: -4.2 },
@@ -2041,7 +2041,7 @@ export class CampusGameEngine {
       this.slowFrameTime = 0;
       this.qualityTimer = 0;
     }
-    if (this.engine) {
+    if (this.engine && (resetQuality || !this.active)) {
       this.adaptiveScale = this.baseScale();
       this.engine.setHardwareScalingLevel(this.adaptiveScale);
     }
@@ -2065,6 +2065,7 @@ export class CampusGameEngine {
       this.sanityPipeline.grainEnabled = high;
     }
     if (!scene) return;
+    if (this.camera) this.camera.maxZ = lite ? (this.emergencyQuality ? 25 : 34) : 82;
     scene.shadowsEnabled = high;
     scene.particlesEnabled = !lite;
     scene.postProcessesEnabled = !lite && graphics !== 'low';
@@ -2109,7 +2110,7 @@ export class CampusGameEngine {
   }
 
   public setMobileInput(partial: Partial<MobileInputState>): void {
-    if (this.inputBlocked || this.paused || !this.active) return;
+    if (this.inputBlocked || this.paused || !this.active || this.activeNote || this.circuitPuzzleOpen) return;
     if (!this.surveillance && typeof partial.crouch === 'boolean') this.crouching = partial.crouch;
     const { lookDeltaX = 0, lookDeltaY = 0, ...rest } = partial;
     Object.assign(this.mobileInput, rest);
@@ -2135,6 +2136,7 @@ export class CampusGameEngine {
 
   public setCircuitSolved(): void {
     this.circuitPuzzleOpen = false;
+    this.focusViewport();
     if (this.circuitSolved) return;
     this.circuitSolved = true;
     this.audio.playPickup();
@@ -2146,6 +2148,8 @@ export class CampusGameEngine {
   }
 
   public closeOverlays(): void {
+    this.clearInput();
+    this.focusViewport();
     this.activeNote = null;
     this.circuitPuzzleOpen = false;
   }
@@ -2185,6 +2189,7 @@ export class CampusGameEngine {
     this.active = true;
     this.paused = false;
     this.resetMatchState();
+    this.focusViewport();
     this.audio.unlock();
     this.syncAudioState();
     this.audio.playSchoolBell(0.7);
@@ -2207,6 +2212,7 @@ export class CampusGameEngine {
     const me = initialRoom.players.find((p) => p.id === client.playerId);
     if (me) this.pos.set(me.x, me.y, me.z);
     this.applyRoomSnapshot(initialRoom);
+    this.focusViewport();
     this.audio.unlock();
     this.syncAudioState();
     this.audio.playSchoolBell(0.7);
@@ -2258,6 +2264,7 @@ export class CampusGameEngine {
 
   public setPaused(paused: boolean): void {
     this.paused = paused;
+    if (!paused) this.focusViewport();
     this.clearInput();
     if (paused && document.pointerLockElement === this.canvas) {
       document.exitPointerLock?.();
@@ -2267,6 +2274,7 @@ export class CampusGameEngine {
 
   public setInputBlocked(blocked: boolean): void {
     this.inputBlocked = blocked;
+    if (!blocked && this.active && !this.paused) this.focusViewport();
     if (blocked) {
       this.closeSurveillance();
       this.clearInput();
@@ -2276,6 +2284,7 @@ export class CampusGameEngine {
 
   private clearInput = (): void => {
     this.keys.clear();
+    this.dragPointer = null;
     Object.assign(this.mobileInput, { moveX: 0, moveZ: 0, lookDeltaX: 0, lookDeltaY: 0, sprint: false, jumpQueued: false, droneLift: 0 });
     this.voice?.setPttHeld(false);
   };
@@ -2317,10 +2326,12 @@ export class CampusGameEngine {
     this.activeNote = null;
     this.circuitPuzzleOpen = false;
     this.elapsedSec = 0;
+    this.smoothedDread=0;this.fpsSamples=[];this.slowFrameTime=0;
     this.monsterPos.set(STATION_POSITIONS.wardenSpawn.x, 0, STATION_POSITIONS.wardenSpawn.z);
     this.wardenRig?.root.position.copyFrom(this.monsterPos);
     this.monsterState = 'patrol';
     this.monsterWpIdx = 6;
+    this.navigator = new WardenNavigator();
     this.lastInvestigate = null;
     this.jumpscareCooldown = 0;
     this.jumpscareArmed = true;
@@ -2337,6 +2348,7 @@ export class CampusGameEngine {
       d.open = false;
       d.locked = Boolean(def?.locked);
       d.targetAngle = def?.rotationY ?? 0;
+      d.pivot.rotation.y = d.targetAngle;
     }
     for (const item of this.items.values()) {
       item.collected = false;
@@ -2485,11 +2497,31 @@ export class CampusGameEngine {
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('mousemove', this.handleMouseMove);
     this.canvas.addEventListener('click', this.handleCanvasClick);
+    this.canvas.addEventListener('pointerdown',this.beginDrag);
+    this.canvas.addEventListener('pointermove',this.dragLook);
+    this.canvas.addEventListener('lostpointercapture',this.endDrag);
+  }
+
+  private beginDrag = (e:PointerEvent):void => {
+    if(e.button!==0 || this.dragPointer || document.pointerLockElement || !this.active || this.paused || this.inputBlocked || this.surveillance || this.activeNote || this.circuitPuzzleOpen)return;
+    this.canvas.setPointerCapture(e.pointerId);
+    this.dragPointer={id:e.pointerId,x:e.clientX,y:e.clientY};
+  };
+  private dragLook = (e:PointerEvent):void => {
+    const d=this.dragPointer;
+    if(!d || d.id!==e.pointerId || document.pointerLockElement || this.surveillance)return;
+    const scale=e.pointerType==='mouse'?0.0022*this.settings.mouseSensitivity:0.0042*this.settings.touchSensitivity;
+    this.yaw+=(e.clientX-d.x)*scale;
+    this.pitch=Math.max(-1.35,Math.min(1.35,this.pitch+(e.clientY-d.y)*scale));
+    d.x=e.clientX;d.y=e.clientY;
+  };
+  private endDrag = (e:PointerEvent):void => {
+    if(this.dragPointer?.id===e.pointerId)this.dragPointer=null;
   }
 
   private handleCanvasClick = (): void => {
     this.audio.unlock();
-    if (this.active && !this.paused && !this.inputBlocked && !this.circuitPuzzleOpen && !this.activeNote) {
+    if (this.active && !this.paused && !this.inputBlocked && !this.circuitPuzzleOpen && !this.activeNote && !this.surveillance) {
       if (document.pointerLockElement !== this.canvas && matchMedia('(any-pointer: fine)').matches) {
         try { void Promise.resolve(this.canvas.requestPointerLock?.()).catch(() => {}); } catch { /* unavailable in sandboxed frames */ }
       }
@@ -2509,7 +2541,7 @@ export class CampusGameEngine {
   private handleKeyDown = (e: KeyboardEvent): void => {
     const code = e.code;
     if (!this.active || this.paused || this.inputBlocked || this.circuitPuzzleOpen || this.activeNote ||
-        (e.target instanceof HTMLElement && (e.target.matches('input, textarea, select') || e.target.isContentEditable || (!this.surveillance && e.target.matches('button'))))) return;
+        (e.target instanceof HTMLElement && (e.target.matches('input, textarea, select') || e.target.isContentEditable || (!this.surveillance && e.target.matches('button, summary') && (code==='Space'||code==='Enter'))))) return;
     this.keys.add(code);
     if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code) || (this.surveillance==='drone' && /^(Key[WASDQERCIJKLFX]|Shift|Control)/.test(code))) e.preventDefault();
     if (code === 'KeyT') this.voice?.setPttHeld(true);
@@ -2545,6 +2577,11 @@ export class CampusGameEngine {
     if (e.code === 'KeyT') this.voice?.setPttHeld(false);
   };
 
+  private reachableStation(target:{x:number;z:number},range:number):boolean {
+    return isNearGroundInteraction(this.pos,target,range) &&
+      !this.segmentIntersectsCollider(this.pos.x,this.pos.z,target.x,target.z,1.25);
+  }
+
   private findNearestInteractable(): { prompt: string; action: () => void } | null {
     if (this.escaped || this.incapacitated) return null;
     if (this.hidingSpotId) {
@@ -2569,19 +2606,23 @@ export class CampusGameEngine {
       if(this.lift.floor!==f.index) return {prompt:'[E] Call lift to '+f.label,action:()=>this.requestElevatorMove(f.index,'call')};
     }
 
-    // 1. Collect items
+    // Prioritize the closest reachable pickup, independent of declaration order.
+    let nearest: (typeof WORLD_ITEMS)[number] | undefined;
+    let nearestDistance = 2.2;
     for (const item of WORLD_ITEMS) {
       const iv = this.items.get(item.id);
       if (!iv || iv.collected || (item.id === 'item_exit_key' && !this.securityUnlocked)) continue;
-      if (isNearFloorInteraction(this.pos, item, 2.2, 0.9)) {
-        return {
-          prompt: `[E] Pick up ${item.name}`,
-          action: () => this.collectItem(item),
-        };
-      }
+      if (!isNearFloorInteraction(this.pos,item,nearestDistance,0.9)) continue;
+      if (this.segmentIntersectsCollider(this.pos.x,this.pos.z,item.x,item.z,this.pos.y+1.2)) continue;
+      nearest=item;
+      nearestDistance=Math.hypot(this.pos.x-item.x,this.pos.z-item.z);
+    }
+    if (nearest) {
+      const item=nearest;
+      return {prompt:'[E] Pick up '+item.name,action:()=>this.collectItem(item)};
     }
 
-    if(isNearGroundInteraction(this.pos,CCTV_CONSOLE,1.65))return {prompt:this.powerRestored?'[E] Inspect live CCTV cameras':'CCTV offline · Restore generator',action:()=>{if(this.powerRestored){this.surveillance='cctv';this.cameraIndex=0;this.clearInput();}else this.callbacks.onEventToast('Restore power to activate CCTV.');}};
+    if(this.reachableStation(CCTV_CONSOLE,1.65))return {prompt:this.powerRestored?'[E] Inspect live CCTV cameras':'CCTV offline · Restore generator',action:()=>{if(this.powerRestored){this.surveillance='cctv';this.cameraIndex=0;this.clearInput();if(document.pointerLockElement===this.canvas)document.exitPointerLock?.();}else this.callbacks.onEventToast('Restore power to activate CCTV.');}};
 
     // 2. Doors
     for (const d of CAMPUS_DOORS) {
@@ -2620,10 +2661,11 @@ export class CampusGameEngine {
 
     // 3. Electrical Circuit Panel
     const cp = STATION_POSITIONS.circuitPanel;
-    if (isNearGroundInteraction(this.pos, cp, 2.4) && !this.circuitSolved) {
+    if (this.reachableStation(cp, 2.4) && !this.circuitSolved) {
       return {
         prompt: '[E] Calibrate Electrical Circuit Panel',
         action: () => {
+          this.clearInput();
           this.circuitPuzzleOpen = true;
           if (document.pointerLockElement === this.canvas) document.exitPointerLock?.();
         },
@@ -2632,7 +2674,7 @@ export class CampusGameEngine {
 
     // 4. Backup Generator
     const gen = STATION_POSITIONS.generator;
-    if (isNearGroundInteraction(this.pos, gen, 2.8) && !this.powerRestored) {
+    if (this.reachableStation(gen, 2.8) && !this.powerRestored) {
       const generatorReady = canRestorePower(this.collectedItemIds, this.circuitSolved);
       return {
         prompt:
@@ -2661,7 +2703,7 @@ export class CampusGameEngine {
       ['breakerNorth', STATION_POSITIONS.breakerNorth],
       ['breakerEast', STATION_POSITIONS.breakerEast],
     ] as const) {
-      if (!this.switchesOn.has(id) && isNearGroundInteraction(this.pos, st, 2.2)) {
+      if (!this.switchesOn.has(id) && this.reachableStation(st, 2.2)) {
         return {
           prompt: `[E] Engage ${st.label}`,
           action: () => {
@@ -2705,7 +2747,7 @@ export class CampusGameEngine {
 
   public triggerInteract(): void {
     if (this.activeNote) {
-      this.activeNote = null;
+      this.closeOverlays();
       return;
     }
     if (!this.active || this.paused || this.inputBlocked || this.circuitPuzzleOpen || this.escaped || this.incapacitated) return;
@@ -2732,6 +2774,7 @@ export class CampusGameEngine {
       this.sanity = Math.min(100, this.sanity + 25);
       this.callbacks.onEventToast('Health restored +50.');
     } else if (def.type === 'note' && def.noteText) {
+      this.clearInput();
       this.activeNote = { title: def.name, body: def.noteText };
       if (document.pointerLockElement === this.canvas) document.exitPointerLock?.();
     } else {
@@ -2764,7 +2807,7 @@ export class CampusGameEngine {
         this.exitUnlocked = true;
         this.exitBeaconLight && (this.exitBeaconLight.diffuse = Color3.FromHexString('#22c55e'));
         this.callbacks.onEventToast('Emergency Exit Gate unlocked! Run north to escape!');
-      } else if (def.requiresPower && this.powerRestored) {
+      } else if (!def.isExit && def.requiresPower && this.powerRestored) {
         dv.locked = false;
         dv.open = true;
         this.securityUnlocked = true;
@@ -2843,8 +2886,30 @@ export class CampusGameEngine {
   }
   private getFloorHeightAt(x:number,z:number,currentY:number):number {return walkableHeight(x,z,currentY,this.lift.y);}
 
+  // Four-metre cells cover the full swing of each hinge. Expanding cells at
+  // build time lets each movement substep read just one list without allocation.
+  private nearbyColliders(x:number,z:number,radius:number):BoxCollider[]{
+    if(radius>.5)return this.colliders;
+    if(this.indexedCount!==this.colliders.length){
+      this.collisionGrid.clear();
+      for(const c of this.colliders){
+        const d=c.doorId?CAMPUS_DOORS.find(d=>d.id===c.doorId):undefined;
+        const margin=d?d.width+.65:.5;
+        for(let i=Math.floor((c.minX-margin)/4);i<=Math.floor((c.maxX+margin)/4);i++){
+          for(let j=Math.floor((c.minZ-margin)/4);j<=Math.floor((c.maxZ+margin)/4);j++){
+            const key=i*128+j;
+            const list=this.collisionGrid.get(key);
+            if(list)list.push(c);else this.collisionGrid.set(key,[c]);
+          }
+        }
+      }
+      this.indexedCount=this.colliders.length;
+    }
+    return this.collisionGrid.get(Math.floor(x/4)*128+Math.floor(z/4))??this.emptyCell;
+  }
+
   private collidesAt(nx: number, nz: number, radius = 0.36, footY = this.pos.y, height=1.65, bottomClearance=0.18): boolean {
-    for (const c of this.colliders) {
+    for (const c of this.nearbyColliders(nx,nz,radius)) {
       // Respect vertical elevation so ground walls don't block 2F terrace & upper railings don't block ground
       if (footY + height < c.minY || footY + bottomClearance > c.maxY) continue;
       if (c.doorId) {
@@ -2881,30 +2946,32 @@ export class CampusGameEngine {
     bz: number,
     eyeY: number,
   ): boolean {
-    const dx = bx - ax;
-    const dz = bz - az;
-    const steps = Math.max(4, Math.ceil(Math.hypot(dx, dz) / 0.65));
-    for (let i = 1; i < steps; i++) {
-      const t = i / steps;
-      const sx = ax + dx * t;
-      const sz = az + dz * t;
-      const sy = eyeY + (1.5 - eyeY) * t;
-      for (const c of this.colliders) {
-        if (sy < c.minY || sy > c.maxY) continue;
-        if (c.doorId) {
-          const dv = this.doors.get(c.doorId);
-          if (dv?.open && Math.abs(dv.targetAngle-dv.pivot.rotation.y)<0.22) continue;
-        }
-        if (c.elevatorFloor !== undefined) {
-          const openHere = liftDoorPassable(this.lift,c.elevatorFloor);
-          if (openHere) continue;
-        }
-        if (sx >= c.minX && sx <= c.maxX && sz >= c.minZ && sz <= c.maxZ) {
-          return true;
+    for (const c of this.colliders) {
+      if (eyeY < c.minY || eyeY > c.maxY) continue;
+      if (c.elevatorFloor !== undefined && liftDoorPassable(this.lift,c.elevatorFloor)) continue;
+      if (c.doorId) {
+        const dv=this.doors.get(c.doorId);
+        const def=CAMPUS_DOORS.find(d=>d.id===c.doorId);
+        if(dv&&def){
+          const pivot=dv.pivot,cos=Math.cos(pivot.rotation.y),sin=Math.sin(pivot.rotation.y);
+          const x=ax-pivot.position.x,z=az-pivot.position.z,u=bx-pivot.position.x,v=bz-pivot.position.z;
+          if(segmentHitsBox(x*cos-z*sin,x*sin+z*cos,u*cos-v*sin,u*sin+v*cos,{minX:0,maxX:def.width,minZ:-.075,maxZ:.075})) return true;
+          continue;
         }
       }
+      if(segmentHitsBox(ax,az,bx,bz,c))return true;
     }
     return false;
+  }
+
+  private cameraDistance():number {
+    // Keep a near-plane margin on the player side of walls and closed lift doors.
+    const sin=Math.sin(this.yaw),cos=Math.cos(this.yaw);
+    for(let i=1;i<=29;i++){
+      const d=i*.1;
+      if(this.collidesAt(this.pos.x-sin*d,this.pos.z-cos*d,.23,this.pos.y+1.35+.7*d/2.9,.22,0))return Math.max(0,d-.1);
+    }
+    return 2.9;
   }
 
   private checkWardenLineOfSight(dist: number): boolean {
@@ -2932,7 +2999,7 @@ export class CampusGameEngine {
     const sightRange = (this.flashlightOn ? 15.5 : 8.5) * mul;
     const heardRange = this.sprinting ? 19 : moving ? (this.crouching ? 3 : 8.5) : 0;
     const sameFloor = Math.abs(this.pos.y - this.monsterPos.y) < 2.2;
-    const visible = sameFloor && !this.segmentIntersectsCollider(this.monsterPos.x, this.monsterPos.z, this.pos.x, this.pos.z, this.pos.y + 1.2);
+    const visible = sameFloor && dist < sightRange && !this.segmentIntersectsCollider(this.monsterPos.x, this.monsterPos.z, this.pos.x, this.pos.z, this.pos.y + 1.2);
 
     let tx = this.monsterPos.x;
     let tz = this.monsterPos.z;
@@ -2955,6 +3022,7 @@ export class CampusGameEngine {
           this.incapacitated = true;
           this.active = false;
           const objs = this.computeObjectives();
+          this.closeSurveillance();
           this.callbacks.onGameEnd('defeat', {
             durationSec: Math.round(this.elapsedSec),
             objectivesCompleted: objs.filter((o) => o.completed).length,
@@ -2998,9 +3066,12 @@ export class CampusGameEngine {
     const stepDist = Math.hypot(stepDx, stepDz);
     if (stepDist > 0.15) {
       const move = Math.min(stepDist, speed * dt);
-      this.monsterPos.x += (stepDx / stepDist) * move;
-      this.monsterPos.z += (stepDz / stepDist) * move;
-      this.monsterYaw = Math.atan2(stepDx, stepDz);
+      const x=this.monsterPos.x,z=this.monsterPos.z;
+      if(this.navigator.move(this.monsterPos,{x:tx,z:tz},move,dt,this.doors)){
+        this.monsterYaw=Math.atan2(this.monsterPos.x-x,this.monsterPos.z-z);
+      }else if(this.monsterState==='patrol'){
+        this.monsterWpIdx=(this.monsterWpIdx+1)%PATROL_WAYPOINTS.length;
+      }
     }
   }
 
@@ -3148,7 +3219,7 @@ export class CampusGameEngine {
     const sightSpike = inMenu || this.surveillance ? 0 : this.sightIntensity;
 
     // 1. Creeping 3D fog & ambient darkening pull shadows inward while keeping flashlight readable
-    const targetFogDensity = 0.028 + dread * dread * 0.017 * breathe;
+    const targetFogDensity = (this.liteMode() ? (this.emergencyQuality ? 0.070 : 0.049) : 0.028) + dread * dread * 0.017 * breathe;
     scene.fogDensity += (targetFogDensity - scene.fogDensity) * Math.min(1, dt * 3.0);
     scene.fogColor.set(
       0.035 - dread * 0.014,
@@ -3208,6 +3279,7 @@ export class CampusGameEngine {
       this.camera.setTarget(new Vector3(0, 1.4, 0));
       if (this.flashlight) this.flashlight.intensity = 0;
       if (this.wardenRig) {
+        this.wardenRig.root.setEnabled(true);
         this.wardenRig.root.position.set(-4.5, 0, 5.2);
         this.wardenRig.root.rotation.y = Math.atan2(4.5, -5.2);
         this.wardenRig.animate(dt, 'patrol');
@@ -3289,6 +3361,7 @@ export class CampusGameEngine {
         this.velY = 0;
         this.grounded = true;
       } else {
+        if(groundY < this.pos.y-.08)this.grounded=false;
         this.velY -= 14 * dt;
         this.pos.y += this.velY * dt;
         if (this.pos.y <= groundY + 0.08 && this.velY <= 0.6) {
@@ -3305,7 +3378,7 @@ export class CampusGameEngine {
     }
 
     // Flashlight battery drain & low flicker
-    if (this.flashlightOn) {
+    if (this.flashlightOn && !this.surveillance) {
       this.battery = Math.max(0, this.battery - dt * 0.9);
       if (this.battery <= 0) this.flashlightOn = false;
     }
@@ -3318,7 +3391,7 @@ export class CampusGameEngine {
     const mdx = this.monsterPos.x - this.pos.x;
     const mdz = this.monsterPos.z - this.pos.z;
     const monsterDist = Math.hypot(mdx, mdz, this.monsterPos.y-this.pos.y);
-    if (monsterDist < 12) this.sanity = Math.max(0, this.sanity - dt * 3.2);
+    if (monsterDist < 12 && !this.hidingSpotId && Math.abs(this.pos.y-this.monsterPos.y)<2.2 && !this.segmentIntersectsCollider(this.pos.x,this.pos.z,this.monsterPos.x,this.monsterPos.z,this.pos.y+1.2)) this.sanity = Math.max(0, this.sanity - dt * 3.2);
     else if (this.flashlightOn || this.powerRestored) this.sanity = Math.min(100, this.sanity + dt * 1.4);
 
     // Direct Line-Of-Sight detection for dynamic intensifying chase music
@@ -3343,7 +3416,7 @@ export class CampusGameEngine {
     if (monsterDist > 7.5) {
       this.jumpscareArmed = true;
     } else if (
-      monsterDist <= 5.0 &&
+      monsterDist <= 5.0 && nowInSight && !this.surveillance &&
       Math.abs(this.pos.y - this.monsterPos.y) < 2.2 &&
       this.jumpscareArmed &&
       this.jumpscareCooldown <= 0 &&
@@ -3402,7 +3475,7 @@ export class CampusGameEngine {
     if (!atEmergencyExit(this.pos)) this.escapeRetrySec = 0;
 
     // Position camera (first-person or third-person) with cinematic jumpscare shake & FOV punch
-    if (this.camera) {
+    if (this.camera && !this.surveillance) {
       const eyeH = this.hidingSpotId ? 0.95 : this.crouching ? 1.05 : 1.62;
       const bob = moving && this.settings.cameraBob && !this.settings.reducedMotion ? Math.sin(this.bobTimer) * 0.045 : 0;
       const scareProgress =
@@ -3424,14 +3497,14 @@ export class CampusGameEngine {
         Math.cos(this.yaw) * Math.cos(this.pitch),
       );
 
-      if (this.perspective === 'third' && !this.hidingSpotId) {
-        const camBack = 2.9;
+      const camBack = this.perspective === 'third' && !this.hidingSpotId ? this.cameraDistance() : 0;
+      if (camBack > 0.8) {
         this.camera.position.set(
           this.pos.x - Math.sin(this.yaw) * camBack + shakeX,
-          this.pos.y + 2.05 + shakeY,
+          this.pos.y + 1.35 + 0.7*camBack/2.9 + shakeY,
           this.pos.z - Math.cos(this.yaw) * camBack,
         );
-        this.camera.setTarget(new Vector3(this.pos.x + shakeX * 0.5, this.pos.y + 1.35 + shakeY * 0.5, this.pos.z));
+        this.camera.setTarget(new Vector3(this.pos.x + shakeX * 0.5, this.pos.y + 1.35 + shakeY * 0.5 - Math.sin(this.pitch)*camBack, this.pos.z));
         if (this.selfRig) {
           this.selfRig.root.setEnabled(true);
           this.selfRig.root.position.copyFrom(this.pos);
@@ -3467,7 +3540,14 @@ export class CampusGameEngine {
     this.updateSurveillance(dt);
 
     // Update Warden mesh
-    if (this.wardenRig) {
+    if (this.wardenRig && this.camera) {
+      const drawWarden=!this.liteMode() || Vector3.DistanceSquared(this.camera.position,this.monsterPos)<this.camera.maxZ**2;
+      if(this.wardenRig.root.isEnabled()!==drawWarden){
+        this.wardenRig.root.setEnabled(drawWarden);
+        if(drawWarden)this.wardenRig.root.position.copyFrom(this.monsterPos);
+      }
+    }
+    if (this.wardenRig?.root.isEnabled()) {
       const oldX=this.wardenRig.root.position.x,oldZ=this.wardenRig.root.position.z;
       this.wardenRig.root.position.y+=(this.monsterPos.y-this.wardenRig.root.position.y)*Math.min(1,dt*9);
       this.wardenRig.root.position.x += (this.monsterPos.x - this.wardenRig.root.position.x) * Math.min(1, dt * 9);
@@ -3594,6 +3674,9 @@ export class CampusGameEngine {
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('mousemove', this.handleMouseMove);
     this.canvas.removeEventListener('click', this.handleCanvasClick);
+    this.canvas.removeEventListener('pointerdown',this.beginDrag);
+    this.canvas.removeEventListener('pointermove',this.dragLook);
+    this.canvas.removeEventListener('lostpointercapture',this.endDrag);
     this.audio.dispose();
     this.selfRig?.dispose();
     this.wardenRig?.dispose();

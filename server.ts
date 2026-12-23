@@ -1,3 +1,4 @@
+import { blocked, WardenNavigator } from './src/game/navigation.ts';
 import { FLOORS, initialLift, advanceLift, requestLift, inLiftCab, inLiftThreshold, nearLiftCall, isFloorIndex, type LiftState } from './src/game/buildingLayout.ts';
 import 'dotenv/config';
 import crypto from 'node:crypto';
@@ -318,6 +319,7 @@ function resetRoomForMatch(room: InternalRoom): void {
   }
 }
 
+const navigators = new WeakMap<InternalRoom,WardenNavigator>();
 function stepMonsterAI(room: InternalRoom, dt: number): void {
   const speedMul =
     room.difficulty === 'nightmare' ? 1.38 : room.difficulty === 'hard' ? 1.18 : 1.0;
@@ -347,7 +349,7 @@ function stepMonsterAI(room: InternalRoom, dt: number): void {
     const sightRange = (p.flashlightOn ? 16 : 9) * speedMul;
     const heardRange = p.sprinting ? 20 : p.moving ? (p.crouching ? 3.5 : 10) : 0;
 
-    if (!p.hiding && dist < sightRange && dist < bestChaseDist) {
+    if (!p.hiding && dist < sightRange && dist < bestChaseDist && !blocked(room.monster,p,room.doors)) {
       bestChase = p;
       bestChaseDist = dist;
     } else if (!p.hiding && dist < heardRange && dist < bestNoiseDist) {
@@ -381,8 +383,8 @@ function stepMonsterAI(room: InternalRoom, dt: number): void {
         broadcast(room, { type: 'event', message: `The Warden struck ${bestChase.name}!` });
       }
       // Slight knockback cooldown via lost state timer
-      room.monster.x -= (bestChase.x - room.monster.x) * 1.6;
-      room.monster.z -= (bestChase.z - room.monster.z) * 1.6;
+      const retreat={x:room.monster.x-(bestChase.x-room.monster.x)*1.6,z:room.monster.z-(bestChase.z-room.monster.z)*1.6};
+      if(!blocked(room.monster,retreat,room.doors,.29))Object.assign(room.monster,retreat);
       room.monsterStateTimer = 2.2;
       nextState = 'search';
       sendTo(bestChase.socket, { type: 'player:damaged', health: bestChase.health, incapacitated: bestChase.incapacitated });
@@ -421,9 +423,14 @@ function stepMonsterAI(room: InternalRoom, dt: number): void {
   const dist = Math.hypot(dx, dz);
   if (dist > 0.15) {
     const step = Math.min(dist, moveSpeed * dt);
-    room.monster.x += (dx / dist) * step;
-    room.monster.z += (dz / dist) * step;
-    room.monster.yaw = Math.atan2(dx, dz);
+    let nav=navigators.get(room);
+    if(!nav){nav=new WardenNavigator();navigators.set(room,nav);}
+    const x=room.monster.x,z=room.monster.z;
+    if(nav.move(room.monster,{x:targetX,z:targetZ},step,dt,room.doors)){
+      room.monster.yaw=Math.atan2(room.monster.x-x,room.monster.z-z);
+    }else if(nextState==='patrol'){
+      room.monsterWaypointIdx=(room.monsterWaypointIdx+1)%PATROL_WAYPOINTS.length;
+    }
   }
   room.monster.state = nextState;
 
