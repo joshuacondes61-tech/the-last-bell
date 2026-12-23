@@ -1,3 +1,4 @@
+import type { FloorIndex, LiftState } from './buildingLayout.ts';
 export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra';
 export type CameraPerspective = 'first' | 'third';
 export type GamePhase = 'menu' | 'lobby' | 'playing' | 'spectating' | 'paused' | 'victory' | 'defeat';
@@ -62,7 +63,9 @@ export interface InventoryItem {
     | 'medkit'
     | 'security_key'
     | 'exit_key'
-    | 'note';
+    | 'note'
+    | 'drone'
+    | 'scanner';
   name: string;
   description: string;
   count: number;
@@ -78,6 +81,11 @@ export interface ObjectiveState {
 }
 
 export interface PlayerHudState {
+  floor?:FloorIndex;
+  surveillance?:{mode:'cctv'|'drone';cameraIndex:number;droneBattery:number;droneDistance:number};
+  droneBattery?:number;
+  scanSeconds?:number;
+  lift?:{floor:FloorIndex;target:FloorIndex;phase:LiftState['phase'];aboard:boolean};
   health: number;
   stamina: number;
   sanity: number;
@@ -118,6 +126,7 @@ export type MonsterAIState =
 export interface NetPlayerState {
   id: string;
   name: string;
+  toolIds?:string[];
   ready: boolean;
   isHost: boolean;
   x: number;
@@ -170,6 +179,7 @@ export interface RoomSnapshot {
   circuitSolved: boolean;
   securityUnlocked: boolean;
   exitUnlocked: boolean;
+  lift:LiftState;
   monster: NetMonsterState;
   objectives: ObjectiveState[];
   startedAtMs: number;

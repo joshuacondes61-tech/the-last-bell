@@ -16,6 +16,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { FLOORS } from './game/buildingLayout';
+import { CAMERA_FEEDS } from './game/surveillance';
 import { CampusGameEngine } from './game/GameEngine';
 import {
   DEFAULT_SETTINGS,
@@ -378,6 +380,8 @@ function GameShell() {
         if (e.code === 'Escape') {
           if (modal !== 'none') {
             setModal('none');
+          } else if (hud.surveillance) {
+            engineRef.current?.exitSurveillance();
           } else if (hud.activeNote || hud.circuitPuzzleOpen) {
             engineRef.current?.closeOverlays();
           } else {
@@ -395,7 +399,7 @@ function GameShell() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [phase, modal, hud.activeNote, hud.circuitPuzzleOpen]);
+  }, [phase, modal, hud.activeNote, hud.circuitPuzzleOpen, hud.surveillance]);
 
   const handleSettingsChange = (next: GameSettings) => {
     setSettings(next);
@@ -937,6 +941,29 @@ function GameShell() {
             </div>
           )}
 
+          {hud.lift?.aboard && !hud.surveillance && (
+            <div className="fixed z-40 top-24 left-1/2 -translate-x-1/2 bg-[#10171c]/95 border border-teal-400/35 px-3 py-2 text-center shadow-xl">
+              <div className="text-[10px] uppercase tracking-widest text-teal-300">Service lift · {hud.lift.phase==='idle'?'Select floor':hud.lift.phase+' to '+FLOORS[hud.lift.target].label}</div>
+              <div className="flex gap-2 mt-2">{FLOORS.map(f=><button key={f.index} onClick={()=>engineRef.current?.selectElevatorFloor(f.index)} disabled={hud.lift?.phase!=='idle'||hud.lift?.floor===f.index} className={'min-w-10 h-10 border text-sm font-bold '+(hud.lift?.floor===f.index?'border-teal-300 bg-teal-700 text-white':'border-white/25 bg-black/60 text-white disabled:opacity-40')} title={f.name}>{f.label}</button>)}</div>
+              <div className="hidden sm:block text-[10px] text-stone-400 mt-1">Keyboard 1–4</div>
+            </div>
+          )}
+          {!hud.surveillance&&!hud.lift?.aboard&&<div className="fixed z-40 top-[4.5rem] right-4 flex flex-wrap justify-end gap-1.5 max-w-[52vw]">
+            {hud.inventory.some(i=>i.type==='drone')&&<button className="px-2.5 py-2 bg-black/75 border border-teal-400/40 text-teal-200 text-xs" onClick={()=>engineRef.current?.toggleDrone()}>Drone {hud.droneBattery}% · R</button>}
+            {hud.inventory.some(i=>i.type==='scanner')&&<button className="px-2.5 py-2 bg-black/75 border border-teal-400/40 text-teal-200 text-xs" disabled={Boolean(hud.scanSeconds)} onClick={()=>engineRef.current?.scanMotion()}>Scan {hud.scanSeconds?hud.scanSeconds+'s':'· G'}</button>}
+          </div>}
+          {hud.surveillance&&<div className="pointer-events-none fixed inset-2 border-2 border-teal-400/45 z-30">
+            <div className="pointer-events-auto absolute top-[4.5rem] left-1/2 -translate-x-1/2 bg-[#061716]/95 border border-teal-400/50 px-3 py-2 max-w-[90vw] text-teal-100 shadow-xl">
+              {hud.surveillance.mode==='cctv'?<>
+              <div className="flex items-center gap-2 text-[11px] uppercase tracking-wider"><span className="text-red-400">● LIVE</span><span>CCTV {String(hud.surveillance.cameraIndex+1).padStart(2,'0')} / {CAMERA_FEEDS.length}</span></div>
+              <div className="flex items-center gap-2 mt-2">
+                <button aria-label="Previous camera" onClick={()=>engineRef.current?.selectCamera(hud.surveillance!.cameraIndex-1)} className="px-3 py-2 border border-teal-700">‹</button>
+                <select value={hud.surveillance.cameraIndex} onChange={e=>engineRef.current?.selectCamera(Number(e.target.value))} className="min-w-0 max-w-[48vw] bg-[#0a2320] border border-teal-700 p-2 text-xs">{CAMERA_FEEDS.map((c,i)=><option key={c.id} value={i}>{FLOORS[c.floor].label} · {c.name}</option>)}</select>
+                <button aria-label="Next camera" onClick={()=>engineRef.current?.selectCamera(hud.surveillance!.cameraIndex+1)} className="px-3 py-2 border border-teal-700">›</button>
+              </div></>:<><div className="text-xs tracking-widest">● RECON DRONE · LIVE</div><div className="text-xs mt-1">{hud.surveillance.droneBattery}% battery · {hud.surveillance.droneDistance}/22m signal</div><div className="text-[10px] text-stone-300">Move + look to fly. Your body remains exposed.</div></>}
+              <button onClick={()=>engineRef.current?.exitSurveillance()} className="w-full mt-2 py-1.5 border border-teal-600 text-xs hover:bg-teal-900">Return to player · R</button>
+            </div>
+          </div>}
           {/* Top-left Zone & Compact Objectives */}
           <div className="fixed top-4 left-4 z-20 pointer-events-none max-w-[260px] space-y-2">
             <div className="bg-black/50 backdrop-blur-sm border border-white/10 px-3 py-2">

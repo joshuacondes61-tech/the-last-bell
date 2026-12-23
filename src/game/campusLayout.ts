@@ -1,3 +1,4 @@
+import { BUILDING_BOUNDS, FLOORS, LIFT, LIFT_CALL_X, LIFT_CALL_Z, SHAFT_BOUNDS, STAIR_BOUNDS, UPPER_ROOMS, closestFloor, withinRect } from './buildingLayout.ts';
 import type { DoorDef, HidingSpotDef, RoomZoneDef, WorldItemDef } from './types';
 
 /**
@@ -43,9 +44,9 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
   {
     id: 'admin',
     name: 'Administration Building',
-    x: -16,
+    x: -13.5,
     z: -16,
-    w: 16,
+    w: 11,
     d: 10,
     floorY: 0,
     ceilingY: 4.0,
@@ -117,9 +118,9 @@ export const CAMPUS_ZONES: RoomZoneDef[] = [
   {
     id: 'restrooms',
     name: 'Haunted Restrooms',
-    x: -24,
+    x: -25,
     z: -16,
-    w: 10,
+    w: 12,
     d: 8,
     floorY: 0,
     ceilingY: 3.5,
@@ -420,6 +421,10 @@ export const CAMPUS_DOORS: DoorDef[] = [
   },
 ];
 
+for (const r of UPPER_ROOMS) {
+  CAMPUS_DOORS.push({ id: 'door_'+r.id, label: r.name + ' Door', x: r.doorX, y:r.y, z:r.maxZ, width:1.65, height:2.45, rotationY:0, locked:false });
+}
+
 export const HIDING_SPOTS: HidingSpotDef[] = [
   { id: 'locker_eng_1', kind: 'locker', label: 'Steel Locker', x: -29.8, y: 0, z: -9.5, rotationY: Math.PI / 2, zone: 'Engineering Classroom' },
   { id: 'locker_ee_1', kind: 'locker', label: 'Lab Storage Locker', x: -29.8, y: 0, z: 9.5, rotationY: Math.PI / 2, zone: 'Electrical Engineering Laboratory' },
@@ -586,7 +591,7 @@ export const WORLD_ITEMS: WorldItemDef[] = [
     x: 0.4,
     y: 5.5,
     z: -13.2,
-    zone: '2nd Floor Courtyard Terrace',
+    zone: '2F Academic Terrace',
   },
   {
     id: 'item_note_2f',
@@ -595,52 +600,23 @@ export const WORLD_ITEMS: WorldItemDef[] = [
     description: 'Water-stained card pinned beside the upper shaft.',
     x: 2.2,
     y: 5.5,
-    z: -16.8,
-    zone: '2nd Floor Courtyard Terrace',
+    z: -14.7,
+    zone: '2F Academic Terrace',
     noteText:
-      'Service lift runs on an isolated emergency battery bank between Ground Lobby (G) and the 2nd Floor Terrace (2F). If the shaft doors jam during a power dip, take the West Courtyard Staircase back down—and never linger at the railing when lightning hits.',
+      'The service lift runs on an isolated emergency battery bank. G, 2F, 3F and 4F are all accessible. If the doors are busy, take the west switchback staircase. Keep the doorway clear and never cross a closed landing door.',
   },
 ];
 
-// Single-source-of-truth geometry for the working Service Elevator (Ground y=0 <-> 2F y=4.6)
-export const ELEVATOR_CONFIG = {
-  centerX: 6.0,
-  centerZ: -18.8,
-  width: 2.6,
-  depth: 2.4,
-  height: 2.9,
-  groundY: 0,
-  upperY: 4.6,
-  doorZ: -17.6, // faces North (+Z) into Entrance Lobby & 2F Terrace
-  doorWidth: 1.7,
-  doorHeight: 2.35,
-  groundCallPos: { x: 4.25, y: 1.25, z: -17.55 },
-  upperCallPos: { x: 4.25, y: 5.85, z: -17.55 },
-};
-
-// Single-source-of-truth geometry for the walkable West Courtyard Staircase (Ground y=0 <-> 2F y=4.6)
-export const STAIRCASE_CONFIG = {
-  centerX: -8.6,
-  width: 2.2,
-  startZ: 2.0, // bottom step at y = 0
-  endZ: -8.6, // top step meets landing at y = 4.6
-  groundY: 0,
-  upperY: 4.6,
-  steps: 20,
-  landingMinX: -10.8,
-  landingMaxX: -6.8,
-  landingMinZ: -11.0,
-  landingMaxZ: -8.6,
-};
-
-// Walkable 2nd Floor Courtyard Terrace bounds (open overlooking the stormy courtyard)
-export const UPPER_TERRACE_BOUNDS = {
-  minX: -10.8,
-  maxX: 10.8,
-  minZ: -20.8,
-  maxZ: -11.0,
-  floorY: 4.6,
-};
+// Upper-floor exploration supplies are real interactable items.
+WORLD_ITEMS.push(
+  {id:'item_drone',type:'drone',name:'Recon Drone',description:'Deploy with R. Fly using movement and look input; recall with R. 95 seconds of charge, 22m range.',x:24.0,y:0.9,z:-3.1,zone:'Computer Laboratory'},
+  {id:'item_scanner',type:'scanner',name:'Motion Scanner',description:'Press G to scan for the Warden within 28 meters. 12-second cooldown.',x:-22.5,y:0.9,z:3.5,zone:'Electrical Engineering Laboratory'},
+  { id:'item_bat_3f', type:'battery', name:'Lab Emergency Cell', description:'Restores 55% flashlight charge.', x:-7.4,y:10.1,z:-18.9,zone:'Physics Laboratory' },
+  { id:'item_med_4f', type:'medkit', name:'Archive First Aid Kit', description:'Restores up to 50 health.', x:-7.2,y:14.7,z:-18.8,zone:'Records Archive' },
+  { id:'item_note_4f', type:'note', name:'Last Bell Records', description:'An abandoned campus incident log.', x:0.7,y:14.7,z:-19,zone:'Observation Room',noteText:'The upper floors were evacuated first. The emergency key is still in the Security Office on the ground floor. If you hear the bell, take the stairs instead of waiting in the lift lobby.' }
+);
+export const ELEVATOR_CONFIG = { ...LIFT, groundY:0, upperY:FLOORS[1].y, groundCallPos:{x:LIFT_CALL_X,y:1.25,z:LIFT_CALL_Z},upperCallPos:{x:LIFT_CALL_X,y:5.85,z:LIFT_CALL_Z} };
+export const UPPER_TERRACE_BOUNDS = { ...BUILDING_BOUNDS,floorY:FLOORS[1].y };
 
 // Key interactable stations (generator, circuit puzzle panel, breaker switches)
 export const STATION_POSITIONS = {
@@ -676,66 +652,25 @@ export const PATROL_WAYPOINTS: Array<{ x: number; z: number; zone: string }> = [
   { x: 0, z: -8, zone: 'Outdoor Courtyard' },
 ];
 
-export function resolveZoneName(x: number, y: number, z: number): string {
-  if (y < -2.2) return 'Generator Room (Basement)';
-  const inShaft =
-    Math.abs(x - ELEVATOR_CONFIG.centerX) <= ELEVATOR_CONFIG.width / 2 + 0.1 &&
-    Math.abs(z - ELEVATOR_CONFIG.centerZ) <= ELEVATOR_CONFIG.depth / 2 + 0.1;
-  if (inShaft && y > 0.25) return 'Service Elevator (G ↔ 2F)';
-  if (y >= 2.2) {
-    if (
-      x >= STAIRCASE_CONFIG.centerX - STAIRCASE_CONFIG.width / 2 - 0.3 &&
-      x <= STAIRCASE_CONFIG.centerX + STAIRCASE_CONFIG.width / 2 + 0.3 &&
-      z > STAIRCASE_CONFIG.endZ &&
-      z <= STAIRCASE_CONFIG.startZ + 0.4
-    ) {
-      return 'West Courtyard Staircase';
-    }
-    return '2nd Floor Courtyard Terrace';
+export function resolveZoneName(x:number,y:number,z:number):string {
+  if(y < -2.2) return 'Generator Room (Basement)';
+  if(withinRect(x,z,SHAFT_BOUNDS)) return 'Service Elevator · '+FLOORS[closestFloor(y)].label;
+  if(withinRect(x,z,STAIR_BOUNDS) && y>0.25) return 'West Stairwell · '+FLOORS[closestFloor(y)].label;
+  if(y>=2.3 && withinRect(x,z,BUILDING_BOUNDS)) {
+    const f=FLOORS[closestFloor(y)];
+    const room=UPPER_ROOMS.find(r=>r.floor===f.index&&withinRect(x,z,r));
+    return f.label+' · '+(room?.name||f.name);
   }
-  if (
-    y > 0.3 &&
-    x >= STAIRCASE_CONFIG.centerX - STAIRCASE_CONFIG.width / 2 - 0.3 &&
-    x <= STAIRCASE_CONFIG.centerX + STAIRCASE_CONFIG.width / 2 + 0.3 &&
-    z > STAIRCASE_CONFIG.endZ &&
-    z <= STAIRCASE_CONFIG.startZ + 0.4
-  ) {
-    return 'West Courtyard Staircase';
-  }
-  for (const zone of CAMPUS_ZONES) {
-    if (zone.floorY < -0.5) continue;
-    const hw = zone.w / 2;
-    const hd = zone.d / 2;
-    if (x >= zone.x - hw && x <= zone.x + hw && z >= zone.z - hd && z <= zone.z + hd) {
-      return zone.name;
-    }
-  }
+  for(const zone of CAMPUS_ZONES){if(zone.floorY>=0&&Math.abs(x-zone.x)<=zone.w/2&&Math.abs(z-zone.z)<=zone.d/2)return zone.name;}
   return 'Campus Grounds';
 }
 
 export type FloorSurface = 'tile' | 'concrete' | 'wood' | 'asphalt' | 'metal';
 
-export function resolveFloorSurface(x: number, y: number, z: number): FloorSurface {
-  const inShaft =
-    Math.abs(x - ELEVATOR_CONFIG.centerX) <= ELEVATOR_CONFIG.width / 2 + 0.15 &&
-    Math.abs(z - ELEVATOR_CONFIG.centerZ) <= ELEVATOR_CONFIG.depth / 2 + 0.15;
-  if (inShaft) return 'metal';
-  const onStairs =
-    x >= STAIRCASE_CONFIG.centerX - STAIRCASE_CONFIG.width / 2 - 0.25 &&
-    x <= STAIRCASE_CONFIG.centerX + STAIRCASE_CONFIG.width / 2 + 0.25 &&
-    z >= STAIRCASE_CONFIG.endZ - 0.2 &&
-    z <= STAIRCASE_CONFIG.startZ + 0.2 &&
-    y > 0.12;
-  if (onStairs) return 'concrete';
-  if (y >= 3.2) return 'concrete';
-  if (y < -2.2) return 'metal';
-  for (const zone of CAMPUS_ZONES) {
-    if (zone.floorY < -0.5) continue;
-    const hw = zone.w / 2;
-    const hd = zone.d / 2;
-    if (x >= zone.x - hw && x <= zone.x + hw && z >= zone.z - hd && z <= zone.z + hd) {
-      return zone.floorType;
-    }
-  }
+export function resolveFloorSurface(x:number,y:number,z:number):FloorSurface {
+  if(withinRect(x,z,SHAFT_BOUNDS))return 'metal';
+  if(y>0.3 && (withinRect(x,z,STAIR_BOUNDS)||withinRect(x,z,BUILDING_BOUNDS)))return 'concrete';
+  if(y< -2.2)return 'metal';
+  for(const zone of CAMPUS_ZONES){if(zone.floorY>=0&&Math.abs(x-zone.x)<=zone.w/2&&Math.abs(z-zone.z)<=zone.d/2)return zone.floorType;}
   return 'concrete';
 }

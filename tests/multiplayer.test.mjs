@@ -33,7 +33,7 @@ async function client() {
   };
 }
 
-test('co-op lifecycle: ready checks, match start, session restoration, and rejected remote pickup', { timeout: 25000 }, async t => {
+test('co-op lifecycle: ready checks, match start, session restoration, floor lift, and owned tool pickups', { timeout: 35000 }, async t => {
   const process = spawn(processExec(), ['--import', 'tsx', 'server.ts'], {
     env: { ...globalThis.process.env, PORT: String(port), NODE_ENV: 'production' }, stdio: 'ignore'
   });
@@ -71,5 +71,27 @@ test('co-op lifecycle: ready checks, match start, session restoration, and rejec
   const result = await restored.take('room:joined');
   assert.equal(result.state.status, 'in_progress');
   assert.equal(result.state.players.find(p => p.id === 'guest').connected, true);
+  // A remote request cannot summon the elevator to an arbitrary floor.
+  restored.send({type:'player:action',action:'elevator_call',floor:3});
+  const deniedLift=await restored.take('room:state',m=>m.state.status==='in_progress');
+  assert.equal(deniedLift.state.lift.floor,0);
+  assert.equal(deniedLift.state.lift.phase,'idle');
+  // Host boards the real ground-floor cab. Both clients observe the same ride.
+  host.send({type:'player:move',x:5.8,y:0,z:-18.8,hiding:true});
+  await host.take('room:tick',m=>m.players.some(p=>p.id==='host'&&p.x===5.8&&p.z===-18.8));
+  host.send({type:'player:action',action:'elevator_ride',floor:3});
+  await restored.take('room:tick',m=>m.lift.phase==='moving'&&m.lift.target===3);
+  const arrival=await host.take('room:tick',m=>m.lift.floor===3&&m.lift.phase==='idle');
+  assert.equal(arrival.lift.y,13.8);
+  assert.equal(arrival.players.find(p=>p.id==='host').y,13.8);
+  await restored.take('room:tick',m=>m.lift.floor===3&&m.lift.phase==='idle');
+  // Tool ownership is awarded only by an accepted server-side pickup.
+  restored.send({type:'player:move',x:24,y:0,z:-3.1,hiding:true});
+  await restored.take('room:tick',m=>m.players.some(p=>p.id==='guest'&&p.x===24&&p.z===-3.1));
+  restored.send({type:'player:action',action:'collect_item',itemId:'item_drone'});
+  const pickup=await host.take('room:state',m=>m.state.collectedItemIds.includes('item_drone'));
+  assert.deepEqual(pickup.state.players.find(p=>p.id==='guest').toolIds,['item_drone']);
+  assert.deepEqual(pickup.state.players.find(p=>p.id==='host').toolIds,[]);
+
 });
 function processExec() { return globalThis.process.execPath; }

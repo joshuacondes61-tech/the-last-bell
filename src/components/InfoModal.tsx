@@ -8,7 +8,7 @@ interface InfoModalProps {
 export function InfoModal({ mode, onClose }: InfoModalProps) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-      <div className="w-full max-w-xl bg-[#111318] border border-white/10 p-6 shadow-2xl space-y-5">
+      <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto bg-[#111318] border border-white/10 p-6 shadow-2xl space-y-5">
         <div className="flex items-start justify-between border-b border-white/10 pb-3">
           <div>
             <p className="text-xs text-stone-400">
@@ -44,10 +44,17 @@ export function InfoModal({ mode, onClose }: InfoModalProps) {
                 <span>V · 1st / 3rd Person</span>
                 <span>Tab · Inventory</span>
                 <span>M · Campus Map</span>
-                <span>Esc · Pause Menu</span>
+                <span>Esc · Pause / exit feed</span>
+                <span>1–4 · Elevator floors</span>
+                <span>R · Deploy / recall drone</span>
+                <span>G · Motion scanner</span>
+                <span>Q / E · CCTV feeds</span>
               </div>
             </div>
             <div>
+              <h3 className="text-stone-100 font-medium mb-1">Exploration & Reconnaissance</h3>
+              <p>Explore four levels by elevator or west stairs. After restoring power, inspect live cameras at the Security Office console. Collect the drone in Computer Lab and scanner in EE Lab. Drone flight consumes charge and leaves your body vulnerable.</p>
+            </div><div>
               <h3 className="text-stone-100 font-medium mb-1">Surviving The Warden</h3>
               <p>
                 The Warden listens for sprinting footsteps and spots flashlight beams from farther away. Kill your beam and press <span className="font-mono-tabular text-stone-100">E</span> beside lockers or reading desks to hide.

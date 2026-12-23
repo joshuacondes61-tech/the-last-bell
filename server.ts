@@ -1,3 +1,4 @@
+import { FLOORS, initialLift, advanceLift, requestLift, inLiftCab, inLiftThreshold, nearLiftCall, isFloorIndex, type LiftState } from './src/game/buildingLayout.ts';
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -17,7 +18,7 @@ import type {
   ObjectiveState,
   RoomSnapshot,
 } from './src/game/types.ts';
-import { atEmergencyExit, canRestorePower, canUnlockExit, isNearGroundInteraction } from './src/game/missionRules.ts';
+import { atEmergencyExit, canRestorePower, canUnlockExit, isNearGroundInteraction, isNearFloorInteraction } from './src/game/missionRules.ts';
 import { CAMPUS_DOORS, PATROL_WAYPOINTS, STATION_POSITIONS, WORLD_ITEMS } from './src/game/campusLayout.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -46,6 +47,7 @@ interface InternalPlayer extends NetPlayerState {
 }
 
 interface InternalRoom {
+  lift:LiftState;
   roomCode: string;
   hostId: string;
   status: 'waiting' | 'countdown' | 'in_progress' | 'victory' | 'defeat';
@@ -197,6 +199,7 @@ function serializeRoom(room: InternalRoom): RoomSnapshot {
   const players: NetPlayerState[] = Array.from(room.players.values()).map((p) => ({
     id: p.id,
     name: p.name,
+    toolIds:p.toolIds??[],
     ready: p.ready,
     isHost: p.isHost,
     x: Number(p.x.toFixed(3)),
@@ -233,6 +236,7 @@ function serializeRoom(room: InternalRoom): RoomSnapshot {
     circuitSolved: room.circuitSolved,
     securityUnlocked: room.securityUnlocked,
     exitUnlocked: room.exitUnlocked,
+    lift:room.lift,
     monster: {
       x: Number(room.monster.x.toFixed(3)),
       y: Number(room.monster.y.toFixed(3)),
@@ -264,6 +268,7 @@ function sendTo(ws: WebSocket | null, payload: Record<string, unknown>): void {
 }
 
 function resetRoomForMatch(room: InternalRoom): void {
+  room.lift=initialLift();
   room.doors = buildInitialDoors();
   room.collectedItemIds.clear();
   room.switchesOn.clear();
@@ -305,6 +310,7 @@ function resetRoomForMatch(room: InternalRoom): void {
     p.eliminated = false;
     p.escaped = false;
     p.noiseLevel = 0;
+    p.toolIds=[];
     p.collectedCards.clear();
     p.collectedFuses = 0;
     p.hasExitKey = false;
@@ -472,11 +478,17 @@ setInterval(() => {
 
     if (room.status === 'in_progress') {
       room.elapsedSec += dt;
+      const before=room.lift;
+      const connected=Array.from(room.players.values()).filter(p=>p.connected);
+      const riders=connected.filter(p=>inLiftCab(p,before.y));
+      room.lift=advanceLift(before,dt,connected.some(p=>inLiftThreshold(p,before.floor)));
+      if(before.y!==room.lift.y)for(const rider of riders)rider.y=room.lift.y;
       stepMonsterAI(room, dt);
       room.tickCounter++;
       if (room.tickCounter % 2 === 0) {
         broadcast(room, {
           type: 'room:tick',
+          lift:room.lift,
           elapsedSec: Math.round(room.elapsedSec),
           monster: room.monster,
           players: Array.from(room.players.values()).map((p) => ({
@@ -694,6 +706,7 @@ async function startServer(): Promise<void> {
           const roomCode = generateRoomCode();
           room = {
             roomCode,
+            lift:initialLift(),
             hostId: playerId,
             status: 'waiting',
             countdownSec: 0,
@@ -787,6 +800,7 @@ async function startServer(): Promise<void> {
             resumeToken: crypto.randomBytes(24).toString('hex'),
             lastPingSent: 0,
             noiseLevel: 0,
+            toolIds:[],
             collectedCards: new Set(),
             collectedFuses: 0,
             hasExitKey: false,
@@ -869,9 +883,10 @@ async function startServer(): Promise<void> {
         const z = Number(msg.z);
         if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
           // Basic server-side sanity clamp inside campus bounds
-          player.x = Math.max(-34, Math.min(34, x));
-          player.y = Math.max(-4.5, Math.min(6, y));
-          player.z = Math.max(-25, Math.min(34, z));
+          if(room.lift.phase==='moving'&&inLiftCab(player,room.lift.y)){player.y=room.lift.y;}
+          else {player.x = Math.max(-34, Math.min(34, x));
+          player.y = Math.max(0, Math.min(FLOORS[3].y+2, y));
+          player.z = Math.max(-25, Math.min(34, z));}
         }
         if (Number.isFinite(Number(msg.yaw))) player.yaw = Number(msg.yaw);
         if (Number.isFinite(Number(msg.pitch))) player.pitch = Math.max(-1.5, Math.min(1.5, Number(msg.pitch)));
@@ -886,11 +901,18 @@ async function startServer(): Promise<void> {
 
       if (type === 'player:action' && room.status === 'in_progress' && !player.incapacitated && !player.eliminated && !player.escaped) {
         const action = String(msg.action || '');
-        if (action === 'collect_item') {
+        if(action==='elevator_call'||action==='elevator_ride'){
+          const floor=msg.floor;
+          if(isFloorIndex(floor) && (action==='elevator_ride'?inLiftCab(player,room.lift.y):nearLiftCall(player,floor,3))){
+            room.lift=requestLift(room.lift,floor);
+            broadcast(room,{type:'room:state',state:serializeRoom(room)});
+          }
+        } else if (action === 'collect_item') {
           const itemId = String(msg.itemId || '');
           const def = WORLD_ITEMS.find((i) => i.id === itemId);
-          if (def && isNearGroundInteraction(player, def, 3.4) && !room.collectedItemIds.has(itemId) && (itemId !== 'item_exit_key' || room.securityUnlocked)) {
+          if (def && isNearFloorInteraction(player, def, 3.4,0.9) && !room.collectedItemIds.has(itemId) && (itemId !== 'item_exit_key' || room.securityUnlocked)) {
             room.collectedItemIds.add(itemId);
+            if(def.type==='drone'||def.type==='scanner')player.toolIds=[...(player.toolIds??[]),itemId];
             if (def.type === 'medkit') player.health = Math.min(100, player.health + 50);
             broadcast(room, { type: 'room:state', state: serializeRoom(room) });
             broadcast(room, { type: 'event', message: `${player.name} found ${def.name}.` });
@@ -899,7 +921,7 @@ async function startServer(): Promise<void> {
           const doorId = String(msg.doorId || '');
           const door = room.doors.get(doorId);
           const def = CAMPUS_DOORS.find((d) => d.id === doorId);
-          if (door && def && isNearGroundInteraction(player, def, 3.6)) {
+          if (door && def && isNearFloorInteraction(player, def, 3.6)) {
             if (door.locked) {
               if (def.isExit && canUnlockExit(room.collectedItemIds, room.powerRestored, room.switchesOn)) {
                 door.locked = false;
@@ -912,7 +934,7 @@ async function startServer(): Promise<void> {
                 if (doorId === 'door_security') room.securityUnlocked = true;
                 broadcast(room, { type: 'event', message: `${def.label} unlocked!` });
               }
-            } else {
+            } else if(!door.open||!Array.from(room.players.values()).some(p=>p.connected&&Math.abs(p.y-def.y)<1.6&&Math.hypot(p.x-def.x,p.z-def.z)<0.7)) {
               door.open = !door.open;
             }
             broadcast(room, { type: 'room:state', state: serializeRoom(room) });

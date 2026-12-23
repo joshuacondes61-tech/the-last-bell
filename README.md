@@ -45,3 +45,23 @@ readiness, rejected remote pickup, session restoration, and session impersonatio
 The original 3D models, uploaded texture/audio assets and Firebase settings remain in the
 repository. Test browser performance and microphone behavior on target phones and PCs
 before publishing a multiplayer production deployment.
+
+## Campus exploration & reconnaissance
+
+- Ground campus, 2F academic terrace, 3F laboratories, 4F records/observatory.
+  Use the west switchback stairs or select a lift destination with keys 1–4 / touch buttons.
+  Elevator movement, landing interlocks and door obstructions are synchronized in co-op.
+- Real masonry apertures, glazed windows, swing doors, upper-room furnishings, and floor-aware pickups.
+- Restore generator power, then interact with the CCTV console inside the Security Office.
+  Q/E cycle feeds, R exits; the mobile/desktop camera selector shows all covered rooms.
+- Collect the recon drone in the Computer Lab. R deploys/recalls; WASD/touch stick and look steer.
+  Flight is restricted to the deployment floor, 22m signal radius, and a 95-second charge.
+  Batteries recharge the drone; your character remains physically vulnerable during inspection.
+- Collect the motion scanner in EE Lab; G reports detected motion within 28m, with a 12s cooldown.
+- Warden uses an original articulated procedural rig with an actual stride and chase animation.
+  The Warden's existing AI patrol remains ground-floor. Recon views and drone flight are local
+  to the operator; teammate/monster positions in the feeds are from the real co-op simulation.
+
+Run the automated building geometry, lift state machine, camera coverage, tool ownership and
+Warden joint animation checks with `npm test`. A full visual playthrough on a GPU-equipped
+browser is still needed before production release.
