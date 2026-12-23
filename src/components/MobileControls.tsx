@@ -43,7 +43,7 @@ export function MobileControls({
     const origin = stickOrigin.current;
     if (!origin || origin.id !== e.pointerId) return;
     const t = e;
-    const maxR = 42;
+    const maxR = Math.max(25, e.currentTarget.clientWidth * 0.32);
     const dx = t.clientX - origin.x;
     const dy = t.clientY - origin.y;
     const dist = Math.hypot(dx, dy);
@@ -82,10 +82,10 @@ export function MobileControls({
   };
 
   return (
-    <div className="fixed inset-0 z-30 pointer-events-none touch-controls">
+    <div className="fixed inset-0 z-30 pointer-events-none touch-controls mobile-player-controls">
       {/* Right-half touch camera drag surface */}
       <div
-        className="absolute right-0 top-14 bottom-32 left-1/2 pointer-events-auto touch-none"
+        className="mobile-look absolute right-0 top-14 bottom-32 left-1/2 pointer-events-auto touch-none"
         onPointerDown={onLookStart}
         onPointerMove={onLookMove}
         onPointerUp={onLookEnd}
@@ -95,7 +95,7 @@ export function MobileControls({
 
       {/* Left virtual movement thumbstick */}
       <div
-        className="absolute left-6 bottom-6 w-28 h-28 rounded-full bg-black/35 border border-white/20 flex items-center justify-center pointer-events-auto touch-none"
+        className="mobile-stick absolute left-6 bottom-6 w-28 h-28 rounded-full bg-black/35 border border-white/20 flex items-center justify-center pointer-events-auto touch-none"
         onPointerDown={onStickStart}
         onPointerMove={onStickMove}
         onPointerUp={onStickEnd}
@@ -109,7 +109,7 @@ export function MobileControls({
       </div>
 
       {/* Right thumb action cluster */}
-      <div className="absolute right-5 bottom-5 flex items-end gap-2.5 pointer-events-auto touch-none">
+      <div className="mobile-actions absolute right-5 bottom-5 flex items-end gap-2.5 pointer-events-auto touch-none">
         <button
           onClick={() => onToggleMic()}
           className="w-12 h-12 rounded-full bg-black/55 border border-white/20 flex items-center justify-center text-stone-100"

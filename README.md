@@ -54,7 +54,11 @@ before publishing a multiplayer production deployment.
 - Real masonry apertures, glazed windows, swing doors, upper-room furnishings, and floor-aware pickups.
 - Restore generator power, then interact with the CCTV console inside the Security Office.
   Q/E cycle feeds, R exits; the mobile/desktop camera selector shows all covered rooms.
-- Collect the recon drone in the Computer Lab. R deploys/recalls; WASD/touch stick and look steer.
+- Collect the recon drone in the Computer Lab. R deploys/recalls; WASD/touch stick flies, Space/Q ascends, Ctrl/C/E descends,
+  Shift boosts, F toggles the drone light, and mouse/drag look (or I/J/K/L) steers.
+  Touch flight mode has its own joystick, up/down buttons, boost and drag-look.
+  A clear launch point is selected automatically; the drone can slide along solid geometry
+  and provides compact flight telemetry while normal player panels are hidden.
   Flight is restricted to the deployment floor, 22m signal radius, and a 95-second charge.
   Batteries recharge the drone; your character remains physically vulnerable during inspection.
 - Collect the motion scanner in EE Lab; G reports detected motion within 28m, with a 12s cooldown.
@@ -65,3 +69,9 @@ before publishing a multiplayer production deployment.
 Run the automated building geometry, lift state machine, camera coverage, tool ownership and
 Warden joint animation checks with `npm test`. A full visual playthrough on a GPU-equipped
 browser is still needed before production release.
+
+### Mobile performance and recon update
+
+Phones default to Performance (Low) graphics and WebGL, with independent render resolution rather than native device-pixel-ratio rendering. Existing phone graphics settings migrate once to Performance + Adaptive Quality; players can change them again in Settings. Static walls, slabs and stair details are batched spatially; collisions, moving elevator components and doors remain separate. Performance mode reduces visual effects and uses lighter architecture materials and brighter ambient illumination. When sustained frame drops occur, Adaptive Quality enters an emergency render tier and lowers resolution further; a manual preset change resets that tier. The actual FPS depends on the phone and browser.
+
+The landscape HUD uses compact corner vitals and collapsible objectives; the offline banner is an icon in live gameplay. Drone flight has its own camera HUD and touch controls (joystick, arrows for altitude, boost, drag to look, light, recall).

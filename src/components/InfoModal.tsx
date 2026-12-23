@@ -47,6 +47,8 @@ export function InfoModal({ mode, onClose }: InfoModalProps) {
                 <span>Esc · Pause / exit feed</span>
                 <span>1–4 · Elevator floors</span>
                 <span>R · Deploy / recall drone</span>
+                <span>Drone: Space / Ctrl · Up / down</span>
+                <span>Drone: WASD / drag look · Fly</span>
                 <span>G · Motion scanner</span>
                 <span>Q / E · CCTV feeds</span>
               </div>

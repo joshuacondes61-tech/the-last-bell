@@ -1,12 +1,14 @@
 import { WifiOff } from 'lucide-react';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
-export function OfflineIndicator() {
+export function OfflineIndicator({ compact = false }: { compact?: boolean }) {
   const isOnline = useOnlineStatus();
 
   if (isOnline) {
     return null;
   }
+
+  if (compact) return <span role="status" title="Offline solo mode" aria-label="Offline solo mode" className="p-1 rounded bg-black/60 text-amber-300"><WifiOff className="w-3.5 h-3.5" /></span>;
 
   return (
     <div

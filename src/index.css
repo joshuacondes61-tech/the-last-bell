@@ -121,3 +121,23 @@ html, body, #root {
 @media (any-pointer: fine) and (not (any-pointer: coarse)) {
   .touch-vitals { display: none !important; }
 }
+
+/* Compact landscape gameplay: no status block over either thumb control. */
+@media (any-pointer: coarse) and (orientation: landscape) and (max-height: 480px) {
+  .player-objectives { top: 6px; left: 8px; max-width: 40vw; }
+  .player-objectives details { font-size: 10px; }
+  .player-objectives summary { padding: 3px 6px; }
+  .player-utilities { top: 6px; right: 8px; gap: 4px; }
+  .player-utilities button { padding: 6px; min-width: 32px; min-height: 32px; }
+  .player-tools { top: 43px; right: 8px; }
+  .player-tools button { padding: 5px 8px; }
+  .player-interaction { bottom: 10px; max-width: 34vw; font-size: 10px; }
+  .mobile-player-controls .mobile-stick, .drone-stick {
+    width: 90px; height: 90px; left: 12px; bottom: 12px;
+  }
+  .mobile-player-controls .mobile-stick > div, .drone-stick > span { width: 35px; height: 35px; }
+  .mobile-player-controls .mobile-actions { right: 10px; bottom: 10px; gap: 5px; }
+  .mobile-player-controls .mobile-actions button { width: auto; min-width: 38px; height: 38px; padding: 0 8px; }
+  .mobile-player-controls .mobile-actions button[aria-label="Interact"] { width: 48px; height: 48px; }
+  .mobile-player-controls .mobile-look { top: 55px; bottom: 95px; }
+}

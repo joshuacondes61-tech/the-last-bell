@@ -82,7 +82,7 @@ export interface ObjectiveState {
 
 export interface PlayerHudState {
   floor?:FloorIndex;
-  surveillance?:{mode:'cctv'|'drone';cameraIndex:number;droneBattery:number;droneDistance:number};
+  surveillance?:{mode:'cctv'|'drone';cameraIndex:number;droneBattery:number;droneDistance:number;droneAltitude:number;droneSpeed:number;droneStatus:string;droneLightOn:boolean};
   droneBattery?:number;
   scanSeconds?:number;
   lift?:{floor:FloorIndex;target:FloorIndex;phase:LiftState['phase'];aboard:boolean};
