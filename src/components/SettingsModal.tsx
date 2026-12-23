@@ -9,7 +9,7 @@ interface SettingsModalProps {
 }
 
 const PRESETS: Array<{ id: GraphicsPreset; label: string; desc: string }> = [
-  { id: 'low', label: 'Low', desc: 'Best FPS for low-end & mobile devices (no post-FX, reduced res, 4 lights)' },
+  { id: 'low', label: 'Performance', desc: 'Recommended on phones: lower render resolution, lightweight building materials, no rain or shadows. Adaptive quality reduces load further if needed.' },
   { id: 'medium', label: 'Medium', desc: 'Balanced sharpness & effects for mid-range phones and laptops' },
   { id: 'high', label: 'High', desc: 'Full resolution, chromatic aberration, bump maps & richer rain' },
   { id: 'ultra', label: 'Ultra', desc: 'Supersampled clarity, highest light & particle budget' },

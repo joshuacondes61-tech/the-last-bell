@@ -609,7 +609,7 @@ export const WORLD_ITEMS: WorldItemDef[] = [
 
 // Upper-floor exploration supplies are real interactable items.
 WORLD_ITEMS.push(
-  {id:'item_drone',type:'drone',name:'Recon Drone',description:'Deploy with R. Fly using movement and look input; recall with R. 95 seconds of charge, 22m range.',x:24.0,y:0.9,z:-3.1,zone:'Computer Laboratory'},
+  {id:'item_drone',type:'drone',name:'Recon Drone',description:'Deploy with R. WASD / joystick fly, Space / Ctrl change altitude; drag look or mouse, F light, R recall. 95 seconds of charge, 22m range.',x:24.0,y:0.9,z:-3.1,zone:'Computer Laboratory'},
   {id:'item_scanner',type:'scanner',name:'Motion Scanner',description:'Press G to scan for the Warden within 28 meters. 12-second cooldown.',x:-22.5,y:0.9,z:3.5,zone:'Electrical Engineering Laboratory'},
   { id:'item_bat_3f', type:'battery', name:'Lab Emergency Cell', description:'Restores 55% flashlight charge.', x:-7.4,y:10.1,z:-18.9,zone:'Physics Laboratory' },
   { id:'item_med_4f', type:'medkit', name:'Archive First Aid Kit', description:'Restores up to 50 health.', x:-7.2,y:14.7,z:-18.8,zone:'Records Archive' },

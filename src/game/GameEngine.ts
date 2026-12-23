@@ -16,6 +16,8 @@ import {
   Scene,
   ShadowGenerator,
   SpotLight,
+  StandardMaterial,
+  type BaseTexture,
   Texture,
   TransformNode,
   Vector2,
@@ -35,6 +37,9 @@ import {
 } from './campusLayout';
 import { BUILDING_BOUNDS, FLOORS, FLOOR_HEIGHT, LIFT, LIFT_CALL_X, LIFT_CALL_Z, SHAFT_BOUNDS, STAIR_BOUNDS, STAIR_FLIGHTS, STAIR_LANDINGS, STAIR_STEPS, STAIR_WIDTH, UPPER_ROOMS, advanceLift, closestFloor, inLiftCab, inLiftThreshold, initialLift, isFloorIndex, liftDoorPassable, nearLiftCall, requestLift, walkableHeight, wallRectangles, type FloorIndex, type LiftState, type WallOpening } from './buildingLayout';
 import { atEmergencyExit, canRestorePower, canUnlockExit, isNearGroundInteraction, isNearFloorInteraction } from './missionRules';
+import { advanceDroneFlight, findDroneLaunch, readFlightInput, DRONE_RADIUS, DRONE_HALF_HEIGHT, type DronePoint, type FlightResult } from './droneFlight';
+import { isMobileDevice, renderScale } from './performanceProfile';
+import { batchStaticArchitecture } from './staticBatch';
 import { CAMERA_FEEDS, CCTV_CONSOLE, DRONE_MAX_RANGE, DRONE_SECONDS } from './surveillance';
 import { HorrorAudioEngine } from './audioEngine';
 import { buildSurvivorRig, buildWardenRig, type HumanoidRig, type WardenRig } from './characterBuilder';
@@ -97,6 +102,7 @@ export interface MobileInputState {
   sprint: boolean;
   crouch: boolean;
   jumpQueued: boolean;
+  droneLift: number;
 }
 
 export interface GameEngineCallbacks {
@@ -145,6 +151,11 @@ export class CampusGameEngine {
   private cameraIndex=0;
   private dronePosition=new Vector3();
   private droneYaw=0;
+  private droneOrigin:DronePoint={x:0,y:0,z:0};
+  private droneFloorY=0;
+  private droneSpeed=0;
+  private droneStatus:FlightResult['status']='Hovering';
+  private droneLightOn=true;
   private dronePitch=0;
   private droneCharge=DRONE_SECONDS;
   private scanCooldown=0;
@@ -186,6 +197,13 @@ export class CampusGameEngine {
   private inputBlocked = false;
   private escaped = false;
   private escapeRetrySec = 0;
+  private mobileDevice = isMobileDevice();
+  private emergencyQuality = false;
+  private slowFrameTime = 0;
+  private staticArchitecture: Mesh[] = [];
+  private originalArchitectureMaterials = new Map<Mesh, PBRMaterial>();
+  private liteMaterials = new Map<PBRMaterial, StandardMaterial>();
+  private originalBumps = new Map<PBRMaterial, BaseTexture>();
   private adaptiveScale = 1;
   private qualityTimer = 0;
 
@@ -258,6 +276,7 @@ export class CampusGameEngine {
     sprint: false,
     crouch: false,
     jumpQueued: false,
+    droneLift:0,
   };
   private unsubMp: (() => void) | null = null;
 
@@ -278,11 +297,11 @@ export class CampusGameEngine {
   public async init(): Promise<string> {
     // WebGPU first with automatic WebGL 2 fallback
     let engine: Engine | WebGPUEngine | null = null;
-    const wantAA = this.settings.graphics !== 'low';
-    if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
+    const wantAA = !this.mobileDevice && this.settings.graphics !== 'low';
+    if (!this.mobileDevice && typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
       let wgpu: WebGPUEngine | null = null;
       try {
-        wgpu = new WebGPUEngine(this.canvas, { antialias: wantAA, adaptToDeviceRatio: true });
+        wgpu = new WebGPUEngine(this.canvas, { antialias: wantAA, adaptToDeviceRatio: false });
         await wgpu.initAsync();
         engine = wgpu;
         this.rendererType = 'WebGPU';
@@ -295,7 +314,7 @@ export class CampusGameEngine {
       engine = new Engine(this.canvas, wantAA, {
         preserveDrawingBuffer: false,
         stencil: true,
-        adaptToDeviceRatio: true,
+        adaptToDeviceRatio: false,
         powerPreference: 'high-performance',
       });
       this.rendererType = engine.webGLVersion >= 2 ? 'WebGL 2' : 'WebGL 1';
@@ -311,6 +330,9 @@ export class CampusGameEngine {
     scene.fogDensity = 0.028;
     scene.ambientColor = new Color3(0.14, 0.16, 0.2);
     this.scene = scene;
+    scene.skipPointerMovePicking = true;
+    scene.skipPointerDownPicking = true;
+    scene.skipPointerUpPicking = true;
 
     // Materials
     this.materials = buildCampusMaterials(scene, this.settings.graphics);
@@ -368,9 +390,22 @@ export class CampusGameEngine {
     fl.specular = new Color3(0.95, 0.92, 0.85);
     fl.intensity = 3.6;
     fl.range = 34;
+    fl.renderPriority = 10;
     this.flashlight = fl;
 
     this.buildCampusGeometry(scene);
+    // Other frozen, unparented leaves (floors, ceilings, rails and static decor)
+    // are also safe to batch. Never absorb interactive rigs or parented meshes.
+    const candidates = new Set(this.staticArchitecture);
+    for (const mesh of scene.meshes) {
+      if (mesh instanceof Mesh && mesh.isWorldMatrixFrozen && !mesh.parent && mesh.getChildren().length === 0) candidates.add(mesh);
+    }
+    this.staticArchitecture = batchStaticArchitecture([...candidates]);
+    for (const mesh of this.staticArchitecture) {
+      if (mesh.material instanceof PBRMaterial && mesh.material.alpha === 1 && !mesh.material.needAlphaBlending()) {
+        this.originalArchitectureMaterials.set(mesh, mesh.material);
+      }
+    }
     this.buildParticles(scene);
 
     // Local player 3D rig (visible in third-person view)
@@ -399,8 +434,9 @@ export class CampusGameEngine {
 
     engine.runRenderLoop(() => {
       if (this.disposed) return;
-      const dt = Math.min(0.05, engine.getDeltaTime() / 1000);
-      this.updateAdaptiveQuality(dt, engine.getFps());
+      const frameTime = Math.max(0, engine.getDeltaTime() / 1000);
+      const dt = Math.min(0.12, frameTime);
+      this.updateAdaptiveQuality(Math.min(0.25, frameTime), engine.getFps());
       this.update(dt);
       scene.render();
     });
@@ -416,16 +452,29 @@ export class CampusGameEngine {
   };
 
   private baseScale(): number {
-    return { low: 2.0, medium: 1.4, high: 1, ultra: 0.85 }[this.settings.graphics];
+    return renderScale(this.canvas.clientWidth || 800, this.canvas.clientHeight || 450, this.settings.graphics, this.mobileDevice, this.emergencyQuality);
+  }
+
+  private liteMode(): boolean {
+    return this.emergencyQuality || (this.mobileDevice && this.settings.graphics === 'low');
   }
 
   private updateAdaptiveQuality(dt: number, fps: number): void {
     if (!this.settings.adaptiveQuality || !this.active || this.paused || !this.engine) return;
+    if (dt > 1 / 18) this.slowFrameTime += dt;
+    else this.slowFrameTime = Math.max(0, this.slowFrameTime - dt * 2);
+    if (!this.emergencyQuality && this.slowFrameTime >= 1.2) {
+      this.emergencyQuality = true;
+      this.applyRenderTier();
+      this.adaptiveScale = Math.max(this.adaptiveScale, this.baseScale());
+      this.engine.setHardwareScalingLevel(this.adaptiveScale);
+    }
     this.qualityTimer += dt;
-    if (this.qualityTimer < 3) return;
+    if (this.qualityTimer < 2) return;
     this.qualityTimer = 0;
     if (!Number.isFinite(fps) || fps <= 0) return;
-    const next = fps < 25 ? Math.min(2.5, this.adaptiveScale + 0.25)
+    const limit = Math.max(this.baseScale(), this.mobileDevice || this.emergencyQuality ? 4 : 2.5);
+    const next = fps < 25 ? Math.min(limit, this.adaptiveScale + (fps < 18 ? 0.5 : 0.25))
       : fps > 52 ? Math.max(this.baseScale(), this.adaptiveScale - 0.125) : this.adaptiveScale;
     if (next !== this.adaptiveScale) {
       this.adaptiveScale = next;
@@ -434,7 +483,10 @@ export class CampusGameEngine {
   }
 
   private handleResize = (): void => {
-    this.engine?.resize();
+    if (!this.engine) return;
+    this.adaptiveScale = Math.max(this.baseScale(), this.adaptiveScale);
+    this.engine.setHardwareScalingLevel(this.adaptiveScale);
+    this.engine.resize();
   };
 
   private addWallBox(
@@ -454,6 +506,7 @@ export class CampusGameEngine {
     mesh.material = mat;
     mesh.receiveShadows = true;
     mesh.freezeWorldMatrix();
+    this.staticArchitecture.push(mesh);
     if (collide) {
       this.colliders.push({
         minX: x - w / 2,
@@ -756,7 +809,7 @@ export class CampusGameEngine {
       const screenMat=new PBRMaterial('cctv_screen_'+i,scene);screenMat.albedoTexture=tex;screenMat.emissiveTexture=tex;screenMat.emissiveColor=Color3.White().scale(0.55);
       const screen=MeshBuilder.CreatePlane('security_screen_'+i,{width:0.65,height:0.41},scene);screen.position.set(monitor.position.x,1.35,pos.z-0.756);screen.rotation.y=Math.PI;screen.material=screenMat;
     }
-    this.surveillanceLight=new SpotLight('recon_illumination',Vector3.Zero(),new Vector3(0,-0.25,1),Math.PI*0.65,1.6,scene);this.surveillanceLight.diffuse=Color3.FromHexString('#b0e5cb');this.surveillanceLight.intensity=0;this.surveillanceLight.range=16;
+    this.surveillanceLight=new SpotLight('recon_illumination',Vector3.Zero(),new Vector3(0,-0.25,1),Math.PI*0.65,1.6,scene);this.surveillanceLight.diffuse=Color3.FromHexString('#b0e5cb');this.surveillanceLight.intensity=0;this.surveillanceLight.range=16;this.surveillanceLight.renderPriority=10;this.surveillanceLight.setEnabled(false);
     const drone=new TransformNode('recon_drone',scene);this.droneVisual=drone;
     const body=MeshBuilder.CreateBox('drone_body',{width:0.32,height:0.13,depth:0.45},scene);body.parent=drone;body.material=dark;
     for(const x of [-0.28,0.28])for(const z of [-0.24,0.24]){
@@ -767,22 +820,50 @@ export class CampusGameEngine {
     drone.setEnabled(false);
   }
   private closeSurveillance():void {
-    this.surveillance=null;this.surveillanceLight&&(this.surveillanceLight.intensity=0);this.droneVisual?.setEnabled(false);this.clearInput();
+    this.surveillance=null;if(this.camera)this.camera.minZ=0.22;if(this.surveillanceLight){this.surveillanceLight.intensity=0;this.surveillanceLight.setEnabled(false);}this.flashlight?.setEnabled(true);this.droneVisual?.setEnabled(false);this.clearInput();
   }
-  public exitSurveillance():void {this.closeSurveillance();}
+  public exitSurveillance():void {this.closeSurveillance();this.focusViewport();}
   public selectCamera(index:number):void {
     if(this.surveillance!=='cctv')return;
     this.cameraIndex=(index+CAMERA_FEEDS.length)%CAMERA_FEEDS.length;this.audio.playClick();
   }
+  private droneCanOccupy(p:DronePoint):boolean {
+    // The quadcopter has its own short collision profile, not the player's body.
+    if(p.x < -30.9 || p.x > 30.9 || p.z < -20.9 || p.z > 30.9)return false;
+    if(p.x>SHAFT_BOUNDS.minX-DRONE_RADIUS&&p.x<SHAFT_BOUNDS.maxX+DRONE_RADIUS&&p.z>SHAFT_BOUNDS.minZ-DRONE_RADIUS&&p.z<SHAFT_BOUNDS.maxZ+DRONE_RADIUS)return false;
+    if(this.droneFloorY>0 && this.getFloorHeightAt(p.x,p.z,this.droneFloorY)!==this.droneFloorY)return false;
+    return !this.collidesAt(p.x,p.z,DRONE_RADIUS,p.y-DRONE_HALF_HEIGHT,DRONE_HALF_HEIGHT*2,0);
+  }
+  private focusViewport():void {
+    // Clicking a HUD button otherwise leaves keyboard focus on the button.
+    // Do not depend on pointer lock; drag-look also works in embedded previews.
+    this.canvas.focus?.({preventScroll:true});
+  }
   public toggleDrone():void {
-    if(this.surveillance==='drone'){this.closeSurveillance();this.callbacks.onEventToast('Drone recalled.');return;}
-    if(!this.active||this.paused||this.escaped||this.incapacitated||this.hidingSpotId||this.isPlayerInElevatorCab()||this.surveillance)return;
+    if(this.surveillance==='drone'){this.closeSurveillance();this.focusViewport();this.callbacks.onEventToast('Drone recalled.');return;}
+    if(!this.active||this.paused||this.inputBlocked||this.escaped||this.incapacitated||this.hidingSpotId||this.isPlayerInElevatorCab()||this.surveillance)return;
     if(!this.inventory.some(i=>i.type==='drone')){this.callbacks.onEventToast('Find the recon drone in Computer Laboratory.');return;}
     if(this.droneCharge<=0){this.callbacks.onEventToast('Drone depleted. Pick up another battery to recharge.');return;}
-    this.dronePosition.set(this.pos.x,this.pos.y+1.4,this.pos.z);this.droneYaw=this.yaw;this.dronePitch=0.1;
-    this.surveillance='drone';this.clearInput();this.droneVisual?.setEnabled(true);
-    this.callbacks.onEventToast('Drone deployed. Your body is still vulnerable.');
+    this.droneFloorY=FLOORS[closestFloor(this.pos.y)].y;
+    if(Math.abs(this.pos.y-this.droneFloorY)>0.65){this.callbacks.onEventToast('Deploy the drone from a level floor or landing.');return;}
+    this.droneOrigin={x:this.pos.x,y:this.droneFloorY,z:this.pos.z};
+    const launch=findDroneLaunch(this.droneOrigin,this.droneFloorY,this.yaw,p=>this.droneCanOccupy(p),p=>{
+      const dx=p.x-this.pos.x,dz=p.z-this.pos.z,steps=Math.max(1,Math.ceil(Math.hypot(dx,dz)/0.08));
+      for(let i=0;i<=steps;i++){
+        const t=i/steps;
+        if(this.collidesAt(this.pos.x+dx*t,this.pos.z+dz*t,0.06,p.y-DRONE_HALF_HEIGHT,DRONE_HALF_HEIGHT*2,0))return false;
+      }
+      return true;
+    });
+    if(!launch){this.callbacks.onEventToast('No room to launch. Step away from the wall or furniture.');return;}
+    this.dronePosition.set(launch.x,launch.y,launch.z);
+    this.droneYaw=this.yaw;this.dronePitch=0.06;
+    this.droneSpeed=0;this.droneStatus='Hovering';this.droneLightOn=true;
+    this.surveillance='drone';this.clearInput();this.droneVisual?.setEnabled(true);this.focusViewport();
+    this.callbacks.onEventToast('Drone airborne.');
   }
+  public toggleDroneLight():void {if(this.surveillance==='drone')this.droneLightOn=!this.droneLightOn;}
+  public isSurveillanceActive():boolean {return this.surveillance!==null;}
   public scanMotion():void {
     if(!this.active||this.paused||this.incapacitated||this.escaped||this.surveillance)return;
     if(!this.inventory.some(i=>i.type==='scanner')){this.callbacks.onEventToast('Find the motion scanner in EE Lab.');return;}
@@ -791,8 +872,10 @@ export class CampusGameEngine {
     const dist=Vector3.Distance(this.monsterPos,this.pos);
     this.callbacks.onEventToast(dist<=28?'Motion detected · '+Math.round(dist)+'m · '+FLOORS[closestFloor(this.monsterPos.y)].label:'No motion detected within 28m.');
   }
-  private updateSurveillance(dt:number,inputX:number,inputZ:number):void {
+  private updateSurveillance(dt:number):void {
     if(!this.surveillance||!this.camera)return;
+    if(this.flashlight?.isEnabled())this.flashlight.setEnabled(false);
+    if(this.surveillanceLight&&!this.surveillanceLight.isEnabled())this.surveillanceLight.setEnabled(true);
     if(this.incapacitated||this.escaped||this.health<=0){this.closeSurveillance();return;}
     let eye:Vector3,target:Vector3;
     if(this.surveillance==='cctv'){
@@ -800,19 +883,26 @@ export class CampusGameEngine {
     }else{
       this.droneCharge=Math.max(0,this.droneCharge-dt);
       if(this.droneCharge===0){this.closeSurveillance();this.callbacks.onEventToast('Drone battery depleted.');return;}
-      const floor=FLOORS[closestFloor(this.pos.y)].y;
-      const dx=(Math.sin(this.droneYaw)*inputZ+Math.cos(this.droneYaw)*inputX)*3.1*dt;
-      const dz=(Math.cos(this.droneYaw)*inputZ-Math.sin(this.droneYaw)*inputX)*3.1*dt;
+      if(!this.inputBlocked){
+        const turn=(Number(this.keys.has('KeyL'))-Number(this.keys.has('KeyJ')))*dt*1.8;
+        const tilt=(Number(this.keys.has('KeyK'))-Number(this.keys.has('KeyI')))*dt*1.3;
+        this.droneYaw+=turn;this.dronePitch=Math.max(-1.1,Math.min(1.1,this.dronePitch+tilt));
+        const result=advanceDroneFlight(this.dronePosition,this.droneYaw,readFlightInput(this.keys,this.mobileInput),dt,{
+          origin:this.droneOrigin,floorY:this.droneFloorY,maxRange:DRONE_MAX_RANGE,allowed:p=>this.droneCanOccupy(p)
+        });
+        this.dronePosition.set(result.position.x,result.position.y,result.position.z);
+        this.droneSpeed=result.speed;this.droneStatus=result.status;
+      }
       const p=this.dronePosition;
-      const allowed=(x:number,z:number)=>!(x>SHAFT_BOUNDS.minX&&x<SHAFT_BOUNDS.maxX&&z>SHAFT_BOUNDS.minZ&&z<SHAFT_BOUNDS.maxZ) && Math.hypot(x-this.pos.x,z-this.pos.z)<=DRONE_MAX_RANGE && !this.collidesAt(x,z,0.26,p.y-0.2,0.4) && (floor===0 || this.getFloorHeightAt(x,z,floor)===floor);
-      if(!this.inputBlocked){if(allowed(p.x+dx,p.z))p.x+=dx;if(allowed(p.x,p.z+dz))p.z+=dz;}
       const dir=new Vector3(Math.sin(this.droneYaw)*Math.cos(this.dronePitch),-Math.sin(this.dronePitch),Math.cos(this.droneYaw)*Math.cos(this.dronePitch));
-      eye=p.add(dir.scale(0.34));target=eye.add(dir);
-      if(this.droneVisual){this.droneVisual.position.copyFrom(p);this.droneVisual.rotation.y=this.droneYaw;}
+      // Hide the locally piloted body from its own nose camera to eliminate prop clipping.
+      eye=p.add(dir.scale(0.28));target=eye.add(dir);
+      if(this.droneVisual){this.droneVisual.position.copyFrom(p);this.droneVisual.rotation.y=this.droneYaw;for(const mesh of this.droneVisual.getChildMeshes())mesh.isVisible=false;}
       for(const rotor of this.droneRotors)rotor.rotation.y+=dt*44;
     }
     this.camera.position.copyFrom(eye);this.camera.setTarget(target);this.camera.fov=1.33;
-    if(this.surveillanceLight){this.surveillanceLight.position.copyFrom(eye);this.surveillanceLight.direction=target.subtract(eye).normalize();this.surveillanceLight.intensity=this.surveillance==='drone'?2.8:2;}
+    this.camera.minZ=this.surveillance==='drone'?0.06:0.22;
+    if(this.surveillanceLight){this.surveillanceLight.position.copyFrom(eye);this.surveillanceLight.direction=target.subtract(eye).normalize();this.surveillanceLight.intensity=this.surveillance==='drone'?(this.droneLightOn?3.6:0):2;}
     if(this.selfRig){this.selfRig.root.setEnabled(true);this.selfRig.root.position.copyFrom(this.pos);this.selfRig.root.rotation.y=this.yaw;this.selfRig.animate(dt,{moving:false,sprinting:false,crouching:this.crouching,incapacitated:this.incapacitated,flashlightOn:this.flashlightOn});}
   }
 
@@ -1944,44 +2034,72 @@ export class CampusGameEngine {
   }
 
   public applyGraphicsSettings(next: GameSettings): void {
+    const resetQuality = next.graphics !== this.settings.graphics || next.adaptiveQuality !== this.settings.adaptiveQuality;
     this.settings = { ...next };
+    if (resetQuality) {
+      this.emergencyQuality = false;
+      this.slowFrameTime = 0;
+      this.qualityTimer = 0;
+    }
     if (this.engine) {
       this.adaptiveScale = this.baseScale();
       this.engine.setHardwareScalingLevel(this.adaptiveScale);
     }
-    if (this.flashlight) this.flashlight.shadowEnabled = Boolean(this.flashlightShadows) && (next.graphics === 'high' || next.graphics === 'ultra');
-    if (this.camera) {
-      this.camera.fov = (next.fov * Math.PI) / 180;
-    }
-    if (this.rainSystem) {
-      this.rainSystem.emitRate =
-        next.graphics === 'low' ? 45 : next.graphics === 'medium' ? 180 : next.graphics === 'high' ? 360 : 580;
-    }
-    if (this.dustSystem) {
-      this.dustSystem.emitRate = next.graphics === 'low' ? 0 : next.graphics === 'medium' ? 10 : next.graphics === 'high' ? 22 : 30;
-    }
-    // Toggle expensive post-processing pipeline cleanly off on Low preset for budget GPUs
+    if (this.camera) this.camera.fov = (next.fov * Math.PI) / 180;
+    this.applyRenderTier();
+    this.audio.setVolumes(next.masterVolume, next.ambientVolume);
+  }
+
+  private applyRenderTier(): void {
+    const scene = this.scene;
+    const lite = this.liteMode();
+    const graphics = this.settings.graphics;
+    const high = !lite && (graphics === 'high' || graphics === 'ultra');
+    if (this.flashlight) this.flashlight.shadowEnabled = Boolean(this.flashlightShadows) && high;
+    if (this.rainSystem) this.rainSystem.emitRate = lite ? 0 : graphics === 'low' ? 25 : graphics === 'medium' ? 180 : graphics === 'high' ? 360 : 580;
+    if (this.dustSystem) this.dustSystem.emitRate = lite || graphics === 'low' ? 0 : graphics === 'medium' ? 10 : graphics === 'high' ? 22 : 30;
     if (this.sanityPipeline) {
-      const enablePost = next.graphics !== 'low';
+      const enablePost = !lite && graphics !== 'low';
       this.sanityPipeline.chromaticAberrationEnabled = enablePost;
       this.sanityPipeline.imageProcessingEnabled = enablePost;
-      this.sanityPipeline.grainEnabled = enablePost && (next.graphics === 'high' || next.graphics === 'ultra');
+      this.sanityPipeline.grainEnabled = high;
     }
-    // Cap simultaneous lights per PBR material & disable bump maps on Low preset to stop flicker & boost FPS
-    if (this.scene) {
-      const maxLights =
-        next.graphics === 'low' ? 4 : next.graphics === 'medium' ? 6 : 8;
-      const bumpLevel = next.graphics === 'low' ? 0 : next.graphics === 'medium' ? 0.22 : 0.35;
-      for (const m of this.scene.materials) {
-        if (m instanceof PBRMaterial) {
-          m.maxSimultaneousLights = maxLights;
-          if (m.bumpTexture) {
-            m.bumpTexture.level = bumpLevel;
-          }
-        }
+    if (!scene) return;
+    scene.shadowsEnabled = high;
+    scene.particlesEnabled = !lite;
+    scene.postProcessesEnabled = !lite && graphics !== 'low';
+    if (this.moonLight) this.moonLight.setEnabled(!lite);
+    if (this.hemiLight) {
+      this.hemiLight.diffuse.set(lite ? 0.62 : 0.32, lite ? 0.68 : 0.39, lite ? 0.75 : 0.5);
+      this.hemiLight.groundColor.set(lite ? 0.32 : 0.14, lite ? 0.34 : 0.13, lite ? 0.37 : 0.12);
+      if (lite) this.hemiLight.intensity = 1.1;
+    }
+    if (lite) {
+      for (const light of scene.lights) if (light instanceof PointLight) light.setEnabled(false);
+    } else this.lightCullTimer = 0;
+    for (const m of scene.materials) {
+      if (!(m instanceof PBRMaterial)) continue;
+      m.maxSimultaneousLights = lite ? 2 : graphics === 'low' ? 4 : graphics === 'medium' ? 6 : 8;
+      if (m.bumpTexture && !this.originalBumps.has(m)) this.originalBumps.set(m, m.bumpTexture);
+      m.bumpTexture = lite || graphics === 'low' ? null : this.originalBumps.get(m) ?? null;
+      if (m.bumpTexture) m.bumpTexture.level = graphics === 'medium' ? 0.22 : 0.35;
+    }
+    for (const [mesh, original] of this.originalArchitectureMaterials) {
+      if (!lite) { mesh.material = original; continue; }
+      let simple = this.liteMaterials.get(original);
+      if (!simple) {
+        simple = new StandardMaterial(original.name + '_mobile_lite', scene);
+        simple.diffuseTexture = original.albedoTexture;
+        simple.diffuseColor = original.albedoColor.clone();
+        simple.emissiveTexture = original.emissiveTexture;
+        simple.emissiveColor = original.emissiveColor.clone();
+        simple.specularColor = new Color3(0.03, 0.03, 0.03);
+        simple.backFaceCulling = original.backFaceCulling;
+        simple.maxSimultaneousLights = 2;
+        this.liteMaterials.set(original, simple);
       }
+      mesh.material = simple;
     }
-    this.audio.setVolumes(next.masterVolume, next.ambientVolume);
   }
 
   public updateAppearance(appearance: CharacterAppearance, faceDataUrl: string | null): void {
@@ -1992,7 +2110,7 @@ export class CampusGameEngine {
 
   public setMobileInput(partial: Partial<MobileInputState>): void {
     if (this.inputBlocked || this.paused || !this.active) return;
-    if (typeof partial.crouch === 'boolean') this.crouching = partial.crouch;
+    if (!this.surveillance && typeof partial.crouch === 'boolean') this.crouching = partial.crouch;
     const { lookDeltaX = 0, lookDeltaY = 0, ...rest } = partial;
     Object.assign(this.mobileInput, rest);
     this.mobileInput.lookDeltaX += lookDeltaX;
@@ -2158,7 +2276,7 @@ export class CampusGameEngine {
 
   private clearInput = (): void => {
     this.keys.clear();
-    Object.assign(this.mobileInput, { moveX: 0, moveZ: 0, lookDeltaX: 0, lookDeltaY: 0, sprint: false, jumpQueued: false });
+    Object.assign(this.mobileInput, { moveX: 0, moveZ: 0, lookDeltaX: 0, lookDeltaY: 0, sprint: false, jumpQueued: false, droneLift: 0 });
     this.voice?.setPttHeld(false);
   };
 
@@ -2391,9 +2509,9 @@ export class CampusGameEngine {
   private handleKeyDown = (e: KeyboardEvent): void => {
     const code = e.code;
     if (!this.active || this.paused || this.inputBlocked || this.circuitPuzzleOpen || this.activeNote ||
-        (e.target instanceof HTMLElement && (e.target.matches('input, textarea, select, button') || e.target.isContentEditable))) return;
+        (e.target instanceof HTMLElement && (e.target.matches('input, textarea, select') || e.target.isContentEditable || (!this.surveillance && e.target.matches('button'))))) return;
     this.keys.add(code);
-    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) e.preventDefault();
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code) || (this.surveillance==='drone' && /^(Key[WASDQERCIJKLFX]|Shift|Control)/.test(code))) e.preventDefault();
     if (code === 'KeyT') this.voice?.setPttHeld(true);
     if (e.repeat || this.escaped || this.incapacitated) return;
 
@@ -2403,7 +2521,7 @@ export class CampusGameEngine {
       if(code==='KeyR')this.closeSurveillance();
       return;
     }
-    if(this.surveillance==='drone'){if(code==='KeyR'||code==='KeyE')this.toggleDrone();return;}
+    if(this.surveillance==='drone'){if(code==='KeyR')this.toggleDrone();else if(code==='KeyF')this.toggleDroneLight();return;}
     if(code==='KeyR'){this.toggleDrone();return;}
     if(code==='KeyG'){this.scanMotion();return;}
     if (/^Digit[1-4]$/.test(code)) {
@@ -2442,7 +2560,7 @@ export class CampusGameEngine {
     }
 
     if(this.surveillance==='cctv')return {prompt:'[E] Next camera · [R] Exit CCTV',action:()=>this.selectCamera(this.cameraIndex+1)};
-    if(this.surveillance==='drone')return {prompt:'[E / R] Recall drone',action:()=>this.toggleDrone()};
+    if(this.surveillance==='drone')return null;
     if(this.isPlayerInElevatorCab()){
       return {prompt:this.lift.phase==='idle'?'[E] Next floor · 1–4 Select floor': 'Lift '+this.lift.phase+' · '+FLOORS[this.lift.target].label,action:()=>this.selectElevatorFloor(((this.lift.floor+1)%4) as FloorIndex)};
     }
@@ -2725,10 +2843,10 @@ export class CampusGameEngine {
   }
   private getFloorHeightAt(x:number,z:number,currentY:number):number {return walkableHeight(x,z,currentY,this.lift.y);}
 
-  private collidesAt(nx: number, nz: number, radius = 0.36, footY = this.pos.y, height=1.65): boolean {
+  private collidesAt(nx: number, nz: number, radius = 0.36, footY = this.pos.y, height=1.65, bottomClearance=0.18): boolean {
     for (const c of this.colliders) {
       // Respect vertical elevation so ground walls don't block 2F terrace & upper railings don't block ground
-      if (footY + height < c.minY || footY + 0.18 > c.maxY) continue;
+      if (footY + height < c.minY || footY + bottomClearance > c.maxY) continue;
       if (c.doorId) {
         const dv = this.doors.get(c.doorId);
         if(dv){
@@ -2890,6 +3008,7 @@ export class CampusGameEngine {
     // Flickering fluorescent corridor lights
     const t = performance.now() / 1000;
     for (const zl of this.zoneLights) {
+      if (this.liteMode()) break;
       const powerBoost = this.powerRestored ? 1.38 : 0.72;
       if (zl.flicker && !this.powerRestored && !this.settings.reducedFlashing) {
         const wave = Math.sin(t * 9.5 + zl.phase) * Math.sin(t * 23 + zl.phase * 2);
@@ -2944,7 +3063,7 @@ export class CampusGameEngine {
     }
 
     // Subtle courtyard tree sway in storm wind
-    if (!this.settings.reducedMotion) {
+    if (!this.settings.reducedMotion && !this.liteMode()) {
       for (const tr of this.swayTrees) {
         tr.node.rotation.z = Math.sin(t * 0.9 + tr.phase) * 0.032 + Math.sin(t * 2.3 + tr.phase) * 0.012;
         tr.node.rotation.x = Math.cos(t * 0.7 + tr.phase) * 0.022;
@@ -2960,7 +3079,7 @@ export class CampusGameEngine {
     }
 
     // Flickering broken CRT TV static lights
-    if (!this.settings.reducedFlashing) {
+    if (!this.settings.reducedFlashing && !this.liteMode()) {
       for (const tv of this.tvStaticLights) {
         const w = Math.sin(t * 17 + tv.phase) * Math.sin(t * 29 + tv.phase * 1.7);
         tv.light.intensity = w > 0.65 ? 0.85 : w < -0.5 ? 0.18 : 0.44;
@@ -2969,7 +3088,7 @@ export class CampusGameEngine {
 
     // Throttled PointLight distance culler: keeps only the nearest lights active so shaders never pop/flicker
     this.lightCullTimer -= dt;
-    if (this.lightCullTimer <= 0 && this.scene && this.camera) {
+    if (!this.liteMode() && this.lightCullTimer <= 0 && this.scene && this.camera) {
       this.lightCullTimer = 0.22;
       const camPos = this.camera.position;
       const maxActivePoint =
@@ -3014,19 +3133,19 @@ export class CampusGameEngine {
     if (!scene) return;
 
     const inMenu = this.isMenuOrbit || !this.active;
-    const targetDread = inMenu ? 0 : Math.max(0, Math.min(1, (60 - this.sanity) / 60));
+    const targetDread = inMenu || this.surveillance ? 0 : Math.max(0, Math.min(1, (60 - this.sanity) / 60));
     this.smoothedDread += (targetDread - this.smoothedDread) * Math.min(1, dt * 2.4);
-    const dread = this.smoothedDread;
+    const dread = this.surveillance ? 0 : this.smoothedDread;
 
     const t = performance.now() / 1000;
     const allowPulse = !this.settings.reducedMotion && !this.settings.reducedFlashing;
     const breathe = allowPulse ? 0.86 + 0.14 * Math.sin(t * (1.7 + dread * 2.9)) : 1.0;
 
     const scareSpike =
-      this.jumpscareShakeTimer > 0 && this.jumpscareDuration > 0
+      !this.surveillance && this.jumpscareShakeTimer > 0 && this.jumpscareDuration > 0
         ? this.jumpscareShakeTimer / this.jumpscareDuration
         : 0;
-    const sightSpike = inMenu ? 0 : this.sightIntensity;
+    const sightSpike = inMenu || this.surveillance ? 0 : this.sightIntensity;
 
     // 1. Creeping 3D fog & ambient darkening pull shadows inward while keeping flashlight readable
     const targetFogDensity = 0.028 + dread * dread * 0.017 * breathe;
@@ -3037,13 +3156,13 @@ export class CampusGameEngine {
       0.058 - dread * 0.03,
     );
     if (this.hemiLight) {
-      const targetHemi = 0.55 - dread * 0.21;
+      const targetHemi = this.liteMode() ? 1.1 - dread * 0.10 : 0.55 - dread * 0.21;
       this.hemiLight.intensity += (targetHemi - this.hemiLight.intensity) * Math.min(1, dt * 2.5);
     }
 
     // 2. Post-process radial chromatic aberration, creeping vignette & film grain (skipped on Low preset)
     const p = this.sanityPipeline;
-    if (!p || this.settings.graphics === 'low') return;
+    if (!p || this.settings.graphics === 'low' || this.liteMode()) return;
 
     const abScale = this.settings.reducedJumpscare ? 0.45 : 1.0;
     const abBase = dread * dread * 38 * breathe;
@@ -3140,8 +3259,11 @@ export class CampusGameEngine {
       const moveX = (forwardX * inputZ + rightX * inputX) * speed * dt;
       const moveZ = (forwardZ * inputZ + rightZ * inputX) * speed * dt;
 
-      if (!this.collidesAt(this.pos.x + moveX, this.pos.z)) this.pos.x += moveX;
-      if (!this.collidesAt(this.pos.x, this.pos.z + moveZ)) this.pos.z += moveZ;
+      const steps = Math.max(1, Math.ceil(Math.hypot(moveX, moveZ) / 0.15));
+      for (let step = 0; step < steps; step++) {
+        if (!this.collidesAt(this.pos.x + moveX / steps, this.pos.z)) this.pos.x += moveX / steps;
+        if (!this.collidesAt(this.pos.x, this.pos.z + moveZ / steps)) this.pos.z += moveZ / steps;
+      }
 
       this.audio.playFootstep(
         this.sprinting,
@@ -3342,7 +3464,7 @@ export class CampusGameEngine {
       }
     }
 
-    this.updateSurveillance(dt,inputX,inputZ);
+    this.updateSurveillance(dt);
 
     // Update Warden mesh
     if (this.wardenRig) {
@@ -3408,7 +3530,7 @@ export class CampusGameEngine {
 
     // Throttled HUD callback (~7Hz on low-end, 10Hz otherwise) to prevent React stutter
     this.hudEmitTimer += dt;
-    const hudInterval = this.settings.graphics === 'low' ? 0.14 : 0.1;
+    const hudInterval = this.liteMode() ? 0.18 : this.settings.graphics === 'low' ? 0.14 : 0.1;
     if (this.hudEmitTimer >= hudInterval) {
       this.hudEmitTimer = 0;
       const interact = this.findNearestInteractable();
@@ -3428,7 +3550,7 @@ export class CampusGameEngine {
         incapacitated: this.incapacitated,
         lift: {floor:this.lift.floor,target:this.lift.target,phase:this.lift.phase,aboard:this.isPlayerInElevatorCab()},
         floor:closestFloor(this.pos.y),
-        surveillance:this.surveillance?{mode:this.surveillance,cameraIndex:this.cameraIndex,droneBattery:Math.round(this.droneCharge/DRONE_SECONDS*100),droneDistance:Math.round(Math.hypot(this.dronePosition.x-this.pos.x,this.dronePosition.z-this.pos.z))}:undefined,
+        surveillance:this.surveillance?{mode:this.surveillance,cameraIndex:this.cameraIndex,droneBattery:Math.round(this.droneCharge/DRONE_SECONDS*100),droneDistance:Math.round(Math.hypot(this.dronePosition.x-this.droneOrigin.x,this.dronePosition.z-this.droneOrigin.z)),droneAltitude:Math.round((this.dronePosition.y-this.droneFloorY)*10)/10,droneSpeed:Math.round(this.droneSpeed*10)/10,droneStatus:this.droneStatus,droneLightOn:this.droneLightOn}:undefined,
         droneBattery:Math.round(this.droneCharge/DRONE_SECONDS*100),
         scanSeconds:Math.ceil(this.scanCooldown),
         currentZone: resolveZoneName(this.pos.x, this.pos.y, this.pos.z),

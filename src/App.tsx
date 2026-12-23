@@ -1,3 +1,4 @@
+import { isMobileDevice } from './game/performanceProfile';
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Backpack,
@@ -50,6 +51,7 @@ import { CircuitPuzzleModal } from './components/CircuitPuzzleModal';
 import { DeveloperConsoleModal } from './components/DeveloperConsoleModal';
 import { InfoModal } from './components/InfoModal';
 import { MobileControls } from './components/MobileControls';
+import { DroneHud } from './components/DroneHud';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ProfileModal } from './components/ProfileModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -132,7 +134,7 @@ function detectDefaultGraphics(): GameSettings['graphics'] {
   const nav = navigator as Navigator & { deviceMemory?: number };
   const mem = nav.deviceMemory ?? 8;
   const cores = navigator.hardwareConcurrency ?? 4;
-  const isMobile = /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent);
+  const isMobile = isMobileDevice();
   if (mem <= 3 || cores <= 2) return 'low';
   if (isMobile || mem <= 4 || cores <= 4) return 'low';
   if (mem <= 6 || cores <= 6) return 'medium';
@@ -142,7 +144,18 @@ function detectDefaultGraphics(): GameSettings['graphics'] {
 function loadSettings(): GameSettings {
   try {
     const saved = localStorage.getItem('tlb_settings');
-    if (saved) return { ...DEFAULT_SETTINGS, ...(JSON.parse(saved) as Partial<GameSettings>) };
+    if (saved) {
+      const next = { ...DEFAULT_SETTINGS, ...(JSON.parse(saved) as Partial<GameSettings>) };
+      // One-time migration from the old high-cost mobile defaults; preferences remain editable.
+      if (isMobileDevice() && !localStorage.getItem('tlb_mobile_performance_v2')) {
+        next.graphics = 'low';
+        next.adaptiveQuality = true;
+        localStorage.setItem('tlb_settings', JSON.stringify(next));
+        localStorage.setItem('tlb_mobile_performance_v2', '1');
+      }
+      return next;
+    }
+    if (isMobileDevice()) localStorage.setItem('tlb_mobile_performance_v2', '1');
   } catch {
     // ignore
   }
@@ -394,7 +407,7 @@ function GameShell() {
         if (e.code === 'Escape') {
           if (modal !== 'none') {
             setModal('none');
-          } else if (hud.surveillance) {
+          } else if (engineRef.current?.isSurveillanceActive()) {
             engineRef.current?.exitSurveillance();
           } else if (hud.activeNote || hud.circuitPuzzleOpen) {
             engineRef.current?.closeOverlays();
@@ -403,6 +416,8 @@ function GameShell() {
             setPhase(next);
             engineRef.current?.setPaused(next === 'paused');
           }
+        } else if (engineRef.current?.isSurveillanceActive()) {
+          return;
         } else if (e.code === 'KeyM' && phase === 'playing') {
           setModal((prev) => (prev === 'map' ? 'none' : 'map'));
         } else if (e.code === 'Tab' && phase === 'playing') {
@@ -570,14 +585,14 @@ function GameShell() {
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#07080a] text-[#ece9e4]">
       {/* Live 3D Campus Viewport (always mounted behind menus and during play) */}
-      <canvas ref={canvasRef} className="w-full h-full block outline-none" />
+      <canvas ref={canvasRef} tabIndex={-1} className="w-full h-full block outline-none" />
 
       {/* Subtle atmospheric vignette & low-sanity creeping shadows */}
       <div
         className="pointer-events-none fixed inset-0 transition-opacity duration-300"
         style={{
           background:
-            phase === 'menu'
+            hud.surveillance ? 'none' : phase === 'menu'
               ? 'linear-gradient(90deg, rgba(6,7,10,0.88) 0%, rgba(6,7,10,0.48) 44%, rgba(6,7,10,0.28) 100%)'
               : hud.sanity < 60
                 ? (() => {
@@ -592,10 +607,10 @@ function GameShell() {
       />
 
       {/* Organic creeping peripheral shadow tendrils & subtle chromatic fringe at low sanity */}
-      {phase === 'playing' && hud.sanity < 58 && (() => {
+      {phase === 'playing' && !hud.surveillance && hud.sanity < 58 && (() => {
         const dread = Math.max(0, Math.min(1, (58 - hud.sanity) / 58));
         const motionOk = !settings.reducedMotion && !settings.reducedFlashing;
-        const lowTier = settings.graphics === 'low';
+        const lowTier = settings.graphics === 'low' || isMobileDevice();
         return (
           <div className="pointer-events-none fixed inset-0 overflow-hidden z-10" aria-hidden="true">
             {/* Subtle edge chromatic split ring */}
@@ -656,7 +671,7 @@ function GameShell() {
       })()}
 
       {/* Cinematic 5m Warden Proximity Jumpscare Overlay using the uploaded monster design */}
-      {jumpscare && phase === 'playing' && (
+      {jumpscare && phase === 'playing' && !hud.surveillance && (
         <div
           key={jumpscare.id}
           className="pointer-events-none fixed inset-0 z-30 overflow-hidden flex items-center justify-center"
@@ -691,8 +706,8 @@ function GameShell() {
       )}
 
       {/* Event Toast */}
-      {toast && (
-        <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-[#111318]/95 border border-white/15 text-xs sm:text-sm text-stone-100 shadow-xl max-w-[90vw] text-center">
+      {toast && !hud.surveillance && (
+        <div role="status" className="pointer-events-none fixed top-14 left-1/2 -translate-x-1/2 z-50 px-2.5 py-1.5 bg-[#111318]/85 border border-white/15 text-[11px] sm:text-xs text-stone-100 max-w-[65vw] text-center line-clamp-2">
           {toast}
         </div>
       )}
@@ -944,6 +959,7 @@ function GameShell() {
       {/* IN-GAME HUD */}
       {phase === 'playing' && (
         <>
+          {!hud.surveillance && <>
           {/* Center crosshair dot */}
           <div className="pointer-events-none fixed inset-0 flex items-center justify-center z-10">
             <div className="w-1.5 h-1.5 rounded-full bg-white/70" />
@@ -951,7 +967,7 @@ function GameShell() {
 
           {/* Interaction Prompt */}
           {hud.interactionPrompt && (
-            <div className="pointer-events-none fixed bottom-28 sm:bottom-24 left-1/2 -translate-x-1/2 z-20 px-4 py-2 bg-black/75 border border-white/20 text-xs sm:text-sm text-stone-100 whitespace-nowrap">
+            <div className="pointer-events-none player-interaction fixed bottom-28 sm:bottom-24 left-1/2 -translate-x-1/2 z-20 px-2.5 py-1.5 bg-black/65 border border-white/20 text-[11px] text-stone-100 rounded max-w-[75vw] text-center">
               {hud.interactionPrompt}
             </div>
           )}
@@ -963,53 +979,41 @@ function GameShell() {
               <div className="hidden sm:block text-[10px] text-stone-400 mt-1">Keyboard 1–4</div>
             </div>
           )}
-          {!hud.surveillance&&!hud.lift?.aboard&&<div className="fixed z-40 top-[4.5rem] right-4 flex flex-wrap justify-end gap-1.5 max-w-[52vw]">
+          {!hud.surveillance&&!hud.lift?.aboard&&<div className="player-tools fixed z-40 top-[4.5rem] right-4 flex flex-wrap justify-end gap-1.5 max-w-[52vw]">
             {hud.inventory.some(i=>i.type==='drone')&&<button className="px-2.5 py-2 bg-black/75 border border-teal-400/40 text-teal-200 text-xs" onClick={()=>engineRef.current?.toggleDrone()}>Drone {hud.droneBattery}% · R</button>}
             {hud.inventory.some(i=>i.type==='scanner')&&<button className="px-2.5 py-2 bg-black/75 border border-teal-400/40 text-teal-200 text-xs" disabled={Boolean(hud.scanSeconds)} onClick={()=>engineRef.current?.scanMotion()}>Scan {hud.scanSeconds?hud.scanSeconds+'s':'· G'}</button>}
           </div>}
-          {hud.surveillance&&<div className="pointer-events-none fixed inset-2 border-2 border-teal-400/45 z-30">
-            <div className="pointer-events-auto absolute top-[4.5rem] left-1/2 -translate-x-1/2 bg-[#061716]/95 border border-teal-400/50 px-3 py-2 max-w-[90vw] text-teal-100 shadow-xl">
-              {hud.surveillance.mode==='cctv'?<>
-              <div className="flex items-center gap-2 text-[11px] uppercase tracking-wider"><span className="text-red-400">● LIVE</span><span>CCTV {String(hud.surveillance.cameraIndex+1).padStart(2,'0')} / {CAMERA_FEEDS.length}</span></div>
-              <div className="flex items-center gap-2 mt-2">
-                <button aria-label="Previous camera" onClick={()=>engineRef.current?.selectCamera(hud.surveillance!.cameraIndex-1)} className="px-3 py-2 border border-teal-700">‹</button>
-                <select value={hud.surveillance.cameraIndex} onChange={e=>engineRef.current?.selectCamera(Number(e.target.value))} className="min-w-0 max-w-[48vw] bg-[#0a2320] border border-teal-700 p-2 text-xs">{CAMERA_FEEDS.map((c,i)=><option key={c.id} value={i}>{FLOORS[c.floor].label} · {c.name}</option>)}</select>
-                <button aria-label="Next camera" onClick={()=>engineRef.current?.selectCamera(hud.surveillance!.cameraIndex+1)} className="px-3 py-2 border border-teal-700">›</button>
-              </div></>:<><div className="text-xs tracking-widest">● RECON DRONE · LIVE</div><div className="text-xs mt-1">{hud.surveillance.droneBattery}% battery · {hud.surveillance.droneDistance}/22m signal</div><div className="text-[10px] text-stone-300">Move + look to fly. Your body remains exposed.</div></>}
-              <button onClick={()=>engineRef.current?.exitSurveillance()} className="w-full mt-2 py-1.5 border border-teal-600 text-xs hover:bg-teal-900">Return to player · R</button>
+          {/* Compact objectives, expanded only on request. */}
+          <div className="player-objectives fixed top-3 left-3 z-20 max-w-[43vw] sm:max-w-[230px]">
+            <div className="bg-black/50 border border-white/10 rounded px-2 py-1.5 pointer-events-none">
+              <div className="text-[11px] text-stone-200 font-medium truncate">{hud.currentZone}</div>
+              {hud.hiding && <div className="text-[10px] text-amber-300">Hidden</div>}
             </div>
-          </div>}
-          {/* Top-left Zone & Compact Objectives */}
-          <div className="fixed top-4 left-4 z-20 pointer-events-none max-w-[260px] space-y-2">
-            <div className="bg-black/50 backdrop-blur-sm border border-white/10 px-3 py-2">
-              <div className="text-xs text-stone-200 font-medium">{hud.currentZone}</div>
-              {hud.objectives.length > 0 && <div className="sm:hidden text-[10px] text-amber-200 max-w-[160px] truncate">{hud.objectives.find(o => !o.completed)?.label || 'Escape'}</div>}
-              {hud.hiding && <div className="text-[11px] text-amber-300 mt-0.5">Hidden — stay quiet</div>}
+            <div className="touch-controls touch-vitals pointer-events-none mt-1">
+              <div className="flex flex-wrap gap-1">
+                {[
+                  ['HP',hud.health,'text-red-300'],
+                  ['STA',hud.stamina,'text-amber-300'],
+                  ['SAN',hud.sanity,'text-sky-300'],
+                  ['BAT',hud.battery,'text-emerald-300'],
+                ].map(([label,value,color]) => <span key={label} className={String(color)+' bg-black/65 px-1 py-0.5 rounded text-[9px] font-mono-tabular'}>{label} {value}</span>)}
+              </div>
             </div>
-            <div className="hidden sm:block bg-black/45 backdrop-blur-sm border border-white/10 px-3 py-2 space-y-1">
-              {hud.objectives.map((o) => (
-                <div
-                  key={o.id}
-                  className={`text-[11px] flex items-center justify-between gap-2 ${
-                    o.completed ? 'text-emerald-400 line-through' : 'text-stone-300'
-                  }`}
-                >
-                  <span className="truncate">{o.label}</span>
-                  {o.target && (
-                    <span className="font-mono-tabular shrink-0 text-stone-400">
-                      {o.progress}/{o.target}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
+            {hud.objectives.length>0&&<details className="mt-1 bg-black/50 border border-white/10 rounded text-[11px] text-stone-200">
+              <summary className="cursor-pointer px-2 py-1.5 select-none">{hud.objectives.filter(o=>o.completed).length}/{hud.objectives.length} objectives</summary>
+              <div className="max-h-[24vh] overflow-auto px-2 pb-2 space-y-1">
+                {hud.objectives.map(o=><div key={o.id} className={`flex items-center justify-between gap-2 ${o.completed?'text-emerald-400 line-through':'text-stone-300'}`}><span>{o.label}</span>{o.target&&<span className="shrink-0">{o.progress}/{o.target}</span>}</div>)}
+              </div>
+            </details>}
           </div>
 
           {/* Top-right Utility Strip */}
-          <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
-            <span className="hidden sm:inline-block px-2.5 py-1.5 bg-black/50 border border-white/10 text-xs font-mono-tabular text-stone-300">
+          <div className="player-utilities fixed top-4 right-4 z-20 flex items-center gap-2">
+            <span className="desktop-vitals hidden sm:inline-block px-2.5 py-1.5 bg-black/50 border border-white/10 text-xs font-mono-tabular text-stone-300">
               {formatClock(hud.elapsedSec)} · {hud.fps} FPS
             </span>
+            <span className="touch-controls px-1 py-1 bg-black/55 rounded text-[10px] font-mono-tabular text-stone-200">{hud.fps} FPS</span>
+            <OfflineIndicator compact />
             <button
               onClick={() => engineRef.current?.togglePerspective()}
               aria-label="Toggle camera perspective"
@@ -1070,17 +1074,7 @@ function GameShell() {
             </div>
           </div>
 
-          <div className="touch-controls touch-vitals fixed bottom-[8rem] left-5 z-20 pointer-events-none w-32 space-y-1 bg-black/55 border border-white/10 px-2 py-2">
-            {[
-              ['HP', hud.health, 'bg-red-500'],
-              ['STA', hud.stamina, 'bg-amber-400'],
-              ['SAN', hud.sanity, 'bg-sky-400'],
-              ['BAT', hud.battery, 'bg-emerald-400'],
-            ].map(([label,value,color]) => <div key={label} className="flex items-center gap-1.5 text-[10px] text-stone-200"><span className="w-7">{label}</span><div className="flex-1 h-1 bg-white/15"><div className={String(color) + ' h-full'} style={{width: value + '%'}} /></div><span className="w-5 text-right">{value}</span></div>)}
-          </div>
-          {networkStatus === 'reconnecting' && <div role="status" className="fixed top-20 left-1/2 -translate-x-1/2 z-40 px-4 py-2 bg-black/90 border border-amber-500/60 text-amber-200 text-xs">Reconnecting to your room…</div>}
-          {hud.incapacitated && <div className="fixed top-1/3 left-1/2 -translate-x-1/2 z-20 px-4 py-2 bg-red-950/90 border border-red-500 text-red-100 text-sm pointer-events-none">Downed — wait for a teammate to revive you.</div>}
-          {/* Dedicated Landscape Mobile Touch Controls */}
+          {/* Dedicated landscape mobile player controls */}
           {modal === 'none' && !hud.activeNote && !hud.circuitPuzzleOpen && networkStatus !== 'reconnecting' && <MobileControls
             onInput={(p) => engineRef.current?.setMobileInput(p)}
             onInteract={() => engineRef.current?.triggerInteract()}
@@ -1091,6 +1085,22 @@ function GameShell() {
             micMuted={micMuted}
             crouching={hud.crouching}
           />}
+          </>}
+          {hud.surveillance?.mode==='drone'&&<DroneHud telemetry={hud.surveillance} health={hud.health}
+            onInput={p=>engineRef.current?.setMobileInput(p)}
+            onLight={()=>engineRef.current?.toggleDroneLight()}
+            onRecall={()=>engineRef.current?.exitSurveillance()}/>}
+          {hud.surveillance?.mode==='cctv'&&<div className="pointer-events-none fixed inset-1 border border-teal-400/30 z-30">
+            <div className="pointer-events-auto absolute top-2 left-2 flex flex-wrap gap-1 items-center bg-black/70 rounded px-2 py-1.5 max-w-[75vw] text-teal-100">
+              <span className="text-[10px] text-teal-300">● LIVE</span>
+              <button aria-label="Previous camera" onClick={()=>engineRef.current?.selectCamera(hud.surveillance!.cameraIndex-1)} className="px-2 py-1 border border-teal-700 rounded">‹</button>
+              <select aria-label="CCTV camera" value={hud.surveillance.cameraIndex} onChange={e=>engineRef.current?.selectCamera(Number(e.target.value))} className="min-w-0 max-w-[48vw] bg-[#0a2320] border border-teal-700 p-1 text-xs rounded">{CAMERA_FEEDS.map((c,i)=><option key={c.id} value={i}>{FLOORS[c.floor].label} · {c.name}</option>)}</select>
+              <button aria-label="Next camera" onClick={()=>engineRef.current?.selectCamera(hud.surveillance!.cameraIndex+1)} className="px-2 py-1 border border-teal-700 rounded">›</button>
+            </div>
+            <button onClick={()=>engineRef.current?.exitSurveillance()} className="pointer-events-auto absolute right-2 top-2 p-2 bg-black/65 border border-white/20 rounded text-xs">Exit · R</button>
+          </div>}
+          {networkStatus === 'reconnecting' && <div role="status" className="fixed top-20 left-1/2 -translate-x-1/2 z-40 px-4 py-2 bg-black/90 border border-amber-500/60 text-amber-200 text-xs">Reconnecting to your room…</div>}
+          {hud.incapacitated && <div className="fixed top-1/3 left-1/2 -translate-x-1/2 z-20 px-4 py-2 bg-red-950/90 border border-red-500 text-red-100 text-sm pointer-events-none">Downed — wait for a teammate to revive you.</div>}
 
           {/* Readable Note Overlay */}
           {hud.activeNote && (
@@ -1314,7 +1324,7 @@ function GameShell() {
 
       {modal === 'dev' && <DeveloperConsoleModal onClose={() => setModal('none')} />}
 
-      <OfflineIndicator />
+      {phase !== 'playing' && <OfflineIndicator />}
     </div>
   );
 }
