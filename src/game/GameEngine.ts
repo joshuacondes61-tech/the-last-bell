@@ -1,0 +1,3441 @@
+import {
+  Color3,
+  Color4,
+  DefaultRenderingPipeline,
+  DirectionalLight,
+  DynamicTexture,
+  Engine,
+  FreeCamera,
+  HemisphericLight,
+  ImageProcessingConfiguration,
+  Mesh,
+  MeshBuilder,
+  ParticleSystem,
+  PBRMaterial,
+  PointLight,
+  Scene,
+  SpotLight,
+  Texture,
+  TransformNode,
+  Vector2,
+  Vector3,
+  WebGPUEngine,
+} from '@babylonjs/core';
+import {
+  CAMPUS_DOORS,
+  CAMPUS_ZONES,
+  ELEVATOR_CONFIG,
+  HIDING_SPOTS,
+  PATROL_WAYPOINTS,
+  STAIRCASE_CONFIG,
+  STATION_POSITIONS,
+  UPPER_TERRACE_BOUNDS,
+  WORLD_ITEMS,
+  resolveFloorSurface,
+  resolveZoneName,
+} from './campusLayout';
+import { HorrorAudioEngine } from './audioEngine';
+import { buildSurvivorRig, buildWardenRig, type HumanoidRig, type WardenRig } from './characterBuilder';
+import { buildCampusMaterials, type CampusMaterialLibrary } from './pbrTextures';
+import type {
+  CameraPerspective,
+  CharacterAppearance,
+  DifficultyLevel,
+  GameSettings,
+  InventoryItem,
+  MonsterAIState,
+  NetPlayerState,
+  ObjectiveState,
+  PlayerHudState,
+  RoomSnapshot,
+} from './types';
+import type { MultiplayerClient } from '../net/multiplayerClient';
+import type { ProximityVoiceManager } from '../net/voiceChat';
+
+interface BoxCollider {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  doorId?: string;
+  elevatorFloor?: 0 | 1;
+}
+
+interface DoorVisual {
+  id: string;
+  pivot: TransformNode;
+  open: boolean;
+  locked: boolean;
+  targetAngle: number;
+}
+
+interface ItemVisual {
+  id: string;
+  mesh: Mesh;
+  light: PointLight | null;
+  collected: boolean;
+}
+
+interface RemotePeerVisual {
+  id: string;
+  rig: HumanoidRig;
+  targetPos: Vector3;
+  targetYaw: number;
+  spot: SpotLight;
+  state: NetPlayerState;
+}
+
+export interface MobileInputState {
+  moveX: number;
+  moveZ: number;
+  lookDeltaX: number;
+  lookDeltaY: number;
+  sprint: boolean;
+  crouch: boolean;
+  jumpQueued: boolean;
+}
+
+export interface GameEngineCallbacks {
+  onHudUpdate: (hud: PlayerHudState) => void;
+  onGameEnd: (outcome: 'victory' | 'defeat', stats: { durationSec: number; objectivesCompleted: number; totalObjectives: number; playersCount: number }) => void;
+  onEventToast: (message: string) => void;
+  onJumpscare?: (intensity: number) => void;
+}
+
+function createSoftParticleTexture(scene: Scene, name: string): Texture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  grad.addColorStop(0, 'rgba(255,255,255,0.9)');
+  grad.addColorStop(0.5, 'rgba(210,225,245,0.35)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+  return new Texture(canvas.toDataURL('image/png'), scene, false, false);
+}
+
+export class CampusGameEngine {
+  private canvas: HTMLCanvasElement;
+  private engine: Engine | WebGPUEngine | null = null;
+  private scene: Scene | null = null;
+  private materials: CampusMaterialLibrary | null = null;
+  private camera: FreeCamera | null = null;
+  private flashlight: SpotLight | null = null;
+  private hemiLight: HemisphericLight | null = null;
+  private moonLight: DirectionalLight | null = null;
+  private sanityPipeline: DefaultRenderingPipeline | null = null;
+  private smoothedDread = 0;
+  private rainSystem: ParticleSystem | null = null;
+  private dustSystem: ParticleSystem | null = null;
+  private zoneLights: Array<{ light: PointLight; baseIntensity: number; flicker: boolean; indoor: boolean; phase: number }> = [];
+  private exitBeaconLight: PointLight | null = null;
+  private colliders: BoxCollider[] = [];
+  private doors = new Map<string, DoorVisual>();
+  private items = new Map<string, ItemVisual>();
+  private remotePeers = new Map<string, RemotePeerVisual>();
+  private selfRig: HumanoidRig | null = null;
+  private wardenRig: WardenRig | null = null;
+  private swayTrees: Array<{ node: TransformNode; phase: number }> = [];
+  private customAssets: Array<{ dispose: () => void }> = [];
+  private tvStaticLights: Array<{ light: PointLight; phase: number }> = [];
+  // Working Service Elevator (Ground y=0 <-> 2F y=4.6)
+  private elevatorCab: TransformNode | null = null;
+  private elevatorCabLight: PointLight | null = null;
+  private elevatorCabDoors: { left: Mesh; right: Mesh } | null = null;
+  private elevatorLandingDoors: Record<0 | 1, { left: Mesh; right: Mesh } | null> = { 0: null, 1: null };
+  private elevatorIndicatorMats: { ground: PBRMaterial | null; upper: PBRMaterial | null } = { ground: null, upper: null };
+  private elevatorY = ELEVATOR_CONFIG.groundY;
+  private elevatorFloor: 0 | 1 = 0;
+  private elevatorTargetFloor: 0 | 1 = 0;
+  private elevatorState: 'idle' | 'closing' | 'moving' | 'opening' = 'idle';
+  private elevatorDoorOpen = 1; // 0 closed .. 1 open
+  private elevatorMoveProgress = 0;
+  private elevatorStartY = ELEVATOR_CONFIG.groundY;
+  public audio = new HorrorAudioEngine();
+  public rendererType = 'WebGL 2';
+
+  private settings: GameSettings;
+  private appearance: CharacterAppearance;
+  private faceDataUrl: string | null;
+  private callbacks: GameEngineCallbacks;
+  private multiplayer: MultiplayerClient | null = null;
+  private voice: ProximityVoiceManager | null = null;
+
+  // Mode & state
+  private active = false;
+  private paused = false;
+  private isMenuOrbit = true;
+  private isMultiplayer = false;
+  private difficulty: DifficultyLevel = 'normal';
+  private disposed = false;
+
+  // Player physics & vitals
+  private pos = new Vector3(STATION_POSITIONS.playerSpawn.x, 0, STATION_POSITIONS.playerSpawn.z);
+  private velY = 0;
+  private grounded = true;
+  private yaw = 0;
+  private pitch = 0;
+  private health = 100;
+  private stamina = 100;
+  private sanity = 100;
+  private battery = 100;
+  private flashlightOn = true;
+  private crouching = false;
+  private sprinting = false;
+  private hidingSpotId: string | null = null;
+  private preHidePos: Vector3 | null = null;
+  private incapacitated = false;
+  private perspective: CameraPerspective = 'first';
+  private bobTimer = 0;
+
+  // Local objective & inventory state (mirrors server in MP)
+  private inventory: InventoryItem[] = [];
+  private collectedItemIds = new Set<string>();
+  private switchesOn = new Set<string>();
+  private circuitSolved = false;
+  private powerRestored = false;
+  private securityUnlocked = false;
+  private exitUnlocked = false;
+  private activeNote: { title: string; body: string } | null = null;
+  private circuitPuzzleOpen = false;
+  private elapsedSec = 0;
+
+  // Local solo Warden AI
+  private monsterPos = new Vector3(STATION_POSITIONS.wardenSpawn.x, 0, STATION_POSITIONS.wardenSpawn.z);
+  private monsterYaw = 0;
+  private monsterState: MonsterAIState = 'patrol';
+  private monsterWpIdx = 6;
+  private monsterTimer = 0;
+  private lastInvestigate: { x: number; z: number } | null = null;
+  private attackCooldown = 0;
+  private jumpscareCooldown = 0;
+  private jumpscareArmed = true;
+  private jumpscareShakeTimer = 0;
+  private jumpscareDuration = 0.65;
+
+  // Lightning, LOS & atmospheric timers
+  private lightningTimer = 7;
+  private lightningFlash = 0;
+  private bellTimer = 18;
+  private eerieCreakTimer = 11;
+  private waterDripTimer = 4.5;
+  private windGustTimer = 9;
+  private wardenInSight = false;
+  private sightIntensity = 0;
+  private audioMixTimer = 0;
+  private netSendTimer = 0;
+  private hudEmitTimer = 0;
+  private orbitAngle = 0;
+  private fpsSamples: number[] = [];
+
+  // Input
+  private keys = new Set<string>();
+  private mobileInput: MobileInputState = {
+    moveX: 0,
+    moveZ: 0,
+    lookDeltaX: 0,
+    lookDeltaY: 0,
+    sprint: false,
+    crouch: false,
+    jumpQueued: false,
+  };
+  private unsubMp: (() => void) | null = null;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    settings: GameSettings,
+    appearance: CharacterAppearance,
+    faceDataUrl: string | null,
+    callbacks: GameEngineCallbacks,
+  ) {
+    this.canvas = canvas;
+    this.settings = { ...settings };
+    this.appearance = { ...appearance };
+    this.faceDataUrl = faceDataUrl;
+    this.callbacks = callbacks;
+  }
+
+  public async init(): Promise<string> {
+    // WebGPU first with automatic WebGL 2 fallback
+    let engine: Engine | WebGPUEngine | null = null;
+    if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
+      try {
+        const wgpu = new WebGPUEngine(this.canvas, { antialias: true, adaptToDeviceRatio: true });
+        await wgpu.initAsync();
+        engine = wgpu;
+        this.rendererType = 'WebGPU';
+      } catch {
+        engine = null;
+      }
+    }
+    if (!engine) {
+      engine = new Engine(this.canvas, true, {
+        preserveDrawingBuffer: false,
+        stencil: true,
+        adaptToDeviceRatio: true,
+      });
+      this.rendererType = engine.webGLVersion >= 2 ? 'WebGL 2' : 'WebGL 1';
+    }
+    this.engine = engine;
+    this.canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+    });
+
+    const scene = new Scene(engine);
+    scene.clearColor = new Color4(0.025, 0.032, 0.048, 1);
+    scene.fogMode = Scene.FOGMODE_EXP2;
+    scene.fogColor = new Color3(0.035, 0.042, 0.058);
+    scene.fogDensity = 0.028;
+    scene.ambientColor = new Color3(0.14, 0.16, 0.2);
+    this.scene = scene;
+
+    // Materials
+    this.materials = buildCampusMaterials(scene, this.settings.graphics);
+
+    // Base readable moonlight & ambient hemisphere lighting
+    this.hemiLight = new HemisphericLight('hemi_campus', new Vector3(0, 1, 0), scene);
+    this.hemiLight.diffuse = new Color3(0.32, 0.39, 0.5);
+    this.hemiLight.groundColor = new Color3(0.14, 0.13, 0.12);
+    this.hemiLight.intensity = 0.55;
+
+    this.moonLight = new DirectionalLight('moon_dir', new Vector3(-0.35, -0.85, 0.4), scene);
+    this.moonLight.diffuse = new Color3(0.55, 0.68, 0.88);
+    this.moonLight.intensity = 0.42;
+
+    // Main camera
+    const camera = new FreeCamera('player_cam', new Vector3(0, 2.2, -18), scene);
+    camera.minZ = 0.12;
+    camera.maxZ = 95;
+    camera.fov = (this.settings.fov * Math.PI) / 180;
+    this.camera = camera;
+
+    // Native WebGPU/WebGL2 post-processing pipeline for low-sanity chromatic aberration, grain & creeping shadows
+    try {
+      const pipeline = new DefaultRenderingPipeline('campus_sanity_pipeline', false, scene, [camera]);
+      pipeline.chromaticAberrationEnabled = true;
+      pipeline.chromaticAberration.radialIntensity = 1.65;
+      pipeline.chromaticAberration.direction = new Vector2(0, 0);
+      pipeline.chromaticAberration.aberrationAmount = 0;
+
+      pipeline.imageProcessingEnabled = true;
+      pipeline.imageProcessing.vignetteEnabled = true;
+      pipeline.imageProcessing.vignetteBlendMode = ImageProcessingConfiguration.VIGNETTEMODE_MULTIPLY;
+      pipeline.imageProcessing.vignetteColor = new Color4(0.02, 0.015, 0.025, 1);
+      pipeline.imageProcessing.vignetteWeight = 1.2;
+      pipeline.imageProcessing.vignetteStretch = 0;
+
+      pipeline.grainEnabled = true;
+      pipeline.grain.animated = true;
+      pipeline.grain.intensity = 2;
+      this.sanityPipeline = pipeline;
+    } catch {
+      this.sanityPipeline = null;
+    }
+
+    // Dynamic player flashlight beam illuminating real geometry
+    const fl = new SpotLight(
+      'player_flashlight',
+      camera.position.clone(),
+      new Vector3(0, 0, 1),
+      Math.PI / 3.4,
+      8,
+      scene,
+    );
+    fl.diffuse = new Color3(1.0, 0.94, 0.82);
+    fl.specular = new Color3(0.95, 0.92, 0.85);
+    fl.intensity = 3.6;
+    fl.range = 34;
+    this.flashlight = fl;
+
+    this.buildCampusGeometry(scene);
+    this.buildParticles(scene);
+
+    // Local player 3D rig (visible in third-person view)
+    this.selfRig = buildSurvivorRig(scene, 'self', this.appearance, this.faceDataUrl);
+    this.selfRig.root.setEnabled(false);
+
+    // The Warden 3D supernatural rig
+    this.wardenRig = buildWardenRig(scene);
+    this.wardenRig.root.position.copyFrom(this.monsterPos);
+
+    this.applyGraphicsSettings(this.settings);
+    this.bindInputEvents();
+
+    engine.runRenderLoop(() => {
+      if (this.disposed) return;
+      const dt = Math.min(0.05, engine.getDeltaTime() / 1000);
+      this.update(dt);
+      scene.render();
+    });
+
+    window.addEventListener('resize', this.handleResize);
+    return this.rendererType;
+  }
+
+  private handleResize = (): void => {
+    this.engine?.resize();
+  };
+
+  private addWallBox(
+    scene: Scene,
+    name: string,
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    h: number,
+    d: number,
+    mat: PBRMaterial,
+    collide = true,
+  ): Mesh {
+    const mesh = MeshBuilder.CreateBox(name, { width: w, height: h, depth: d }, scene);
+    mesh.position.set(x, y, z);
+    mesh.material = mat;
+    mesh.receiveShadows = true;
+    mesh.freezeWorldMatrix();
+    if (collide) {
+      this.colliders.push({
+        minX: x - w / 2,
+        maxX: x + w / 2,
+        minY: y - h / 2,
+        maxY: y + h / 2,
+        minZ: z - d / 2,
+        maxZ: z + d / 2,
+      });
+    }
+    return mesh;
+  }
+
+  private buildCampusGeometry(scene: Scene): void {
+    const mats = this.materials!;
+
+    // Build each zone floor, ceiling, and subtle zone lighting
+    for (const z of CAMPUS_ZONES) {
+      const floorMat =
+        z.floorType === 'asphalt'
+          ? mats.floorAsphaltWet
+          : z.floorType === 'wood'
+            ? mats.floorWood
+            : z.floorType === 'concrete'
+              ? mats.floorConcrete
+              : z.floorType === 'metal'
+                ? mats.floorMetal
+                : mats.floorTile;
+
+      const floor = MeshBuilder.CreateBox(`floor_${z.id}`, { width: z.w, height: 0.2, depth: z.d }, scene);
+      floor.position.set(z.x, z.floorY - 0.1, z.z);
+      floor.material = floorMat;
+      floor.receiveShadows = true;
+      floor.freezeWorldMatrix();
+
+      if (!z.outdoor) {
+        if (z.id === 'entrance') {
+          // Split Entrance ceiling around the open vertical elevator shaft
+          const shMinX = ELEVATOR_CONFIG.centerX - ELEVATOR_CONFIG.width / 2;
+          const shMaxX = ELEVATOR_CONFIG.centerX + ELEVATOR_CONFIG.width / 2;
+          const shMinZ = ELEVATOR_CONFIG.centerZ - ELEVATOR_CONFIG.depth / 2;
+          const shMaxZ = ELEVATOR_CONFIG.centerZ + ELEVATOR_CONFIG.depth / 2;
+          const minX = z.x - z.w / 2;
+          const maxX = z.x + z.w / 2;
+          const minZ = z.z - z.d / 2;
+          const maxZ = z.z + z.d / 2;
+          const addCeilSlice = (id: string, x0: number, x1: number, z0: number, z1: number) => {
+            const s = MeshBuilder.CreateBox(`ceil_ent_${id}`, { width: x1 - x0, height: 0.2, depth: z1 - z0 }, scene);
+            s.position.set((x0 + x1) / 2, z.ceilingY + 0.1, (z0 + z1) / 2);
+            s.material = mats.ceiling;
+            s.freezeWorldMatrix();
+          };
+          addCeilSlice('w', minX, shMinX, minZ, maxZ);
+          addCeilSlice('e', shMaxX, maxX, minZ, maxZ);
+          addCeilSlice('n', shMinX, shMaxX, shMaxZ, maxZ);
+          addCeilSlice('s', shMinX, shMaxX, minZ, shMinZ);
+        } else {
+          const ceil = MeshBuilder.CreateBox(`ceil_${z.id}`, { width: z.w, height: 0.2, depth: z.d }, scene);
+          ceil.position.set(z.x, z.ceilingY + 0.1, z.z);
+          ceil.material = mats.ceiling;
+          ceil.freezeWorldMatrix();
+        }
+
+        // Fluorescent ceiling fixture housing
+        const fixture = MeshBuilder.CreateBox(`fix_${z.id}`, { width: 1.5, height: 0.08, depth: 0.28 }, scene);
+        fixture.position.set(z.x, z.ceilingY - 0.04, z.z);
+        const fixMat = new PBRMaterial(`fix_mat_${z.id}`, scene);
+        fixMat.emissiveColor = Color3.FromHexString(z.lightColor).scale(0.65);
+        fixMat.albedoColor = Color3.FromHexString('#cbd5e1');
+        fixture.material = fixMat;
+        fixture.freezeWorldMatrix();
+      }
+
+      const light = new PointLight(`pt_${z.id}`, new Vector3(z.x, z.outdoor ? 6.5 : z.ceilingY - 0.45, z.z), scene);
+      light.diffuse = Color3.FromHexString(z.lightColor);
+      light.intensity = z.lightIntensity * 1.15;
+      light.range = Math.max(z.w, z.d) * 1.15;
+      this.zoneLights.push({
+        light,
+        baseIntensity: light.intensity,
+        flicker: Boolean(z.flicker),
+        indoor: !z.outdoor,
+        phase: Math.random() * 10,
+      });
+    }
+
+    // Outer campus perimeter walls keeping every wing enclosed cleanly
+    this.addWallBox(scene, 'wall_outer_west', -31.2, 2.2, 1, 0.4, 4.4, 46, mats.wallConcrete);
+    this.addWallBox(scene, 'wall_outer_east', 31.2, 2.2, 1, 0.4, 4.4, 46, mats.wallConcrete);
+    this.addWallBox(scene, 'wall_outer_south', 0, 2.2, -21.2, 62.8, 4.4, 0.4, mats.wallConcrete);
+    this.addWallBox(scene, 'wall_outer_north_l', -16.8, 2.2, 23.0, 29.2, 4.4, 0.4, mats.wallConcrete);
+    this.addWallBox(scene, 'wall_outer_north_r', 16.8, 2.2, 23.0, 29.2, 4.4, 0.4, mats.wallConcrete);
+    // North Exit alcove walls
+    this.addWallBox(scene, 'exit_alc_l', -5.2, 2.2, 27, 0.4, 4.4, 8, mats.wallConcrete);
+    this.addWallBox(scene, 'exit_alc_r', 5.2, 2.2, 27, 0.4, 4.4, 8, mats.wallConcrete);
+    this.addWallBox(scene, 'exit_alc_back', 0, 2.2, 31.0, 10.8, 4.4, 0.4, mats.wallConcrete);
+
+    // Courtyard colonnade facades with glass windows letting lightning illuminate interiors
+    this.addWallBox(scene, 'court_s_l', -6.8, 2.0, -11, 10.4, 4.0, 0.35, mats.wallHall);
+    this.addWallBox(scene, 'court_s_r', 6.8, 2.0, -11, 10.4, 4.0, 0.35, mats.wallHall);
+    // Glass upper window strip
+    this.addWallBox(scene, 'court_s_glass', 0, 3.25, -11, 3.2, 1.3, 0.08, mats.glassDark, false);
+
+    // West & East courtyard arches/pillars (open walkways to corridors)
+    for (let pz = -8; pz <= 8; pz += 8) {
+      this.addWallBox(scene, `col_w_${pz}`, -11, 2.0, pz, 0.7, 4.0, 0.7, mats.wallConcrete);
+      this.addWallBox(scene, `col_e_${pz}`, 11, 2.0, pz, 0.7, 4.0, 0.7, mats.wallConcrete);
+    }
+
+    // Center courtyard weathered monument / campus clock plinth
+    this.addWallBox(scene, 'courtyard_plinth', 0, 0.55, 0, 2.4, 1.1, 2.4, mats.wallConcrete);
+    const bellObelisk = MeshBuilder.CreateCylinder('courtyard_bell_tower', { diameterTop: 0.7, diameterBottom: 1.0, height: 3.4, tessellation: 8 }, scene);
+    bellObelisk.position.set(0, 2.8, 0);
+    bellObelisk.material = mats.wallConcrete;
+    bellObelisk.freezeWorldMatrix();
+    const bronzeBell = MeshBuilder.CreateCylinder('courtyard_bell', { diameterTop: 0.45, diameterBottom: 0.85, height: 0.85, tessellation: 16 }, scene);
+    bronzeBell.position.set(0, 4.9, 0);
+    bronzeBell.material = mats.generatorRust;
+    bronzeBell.freezeWorldMatrix();
+
+    // Wing interior dividers with doorway openings
+    this.addWallBox(scene, 'div_west_1', -17, 2.0, -11.5, 0.3, 4.0, 8.8, mats.wallHall);
+    this.addWallBox(scene, 'div_west_2', -17, 2.0, 0.0, 0.3, 4.0, 9.6, mats.wallHall);
+    this.addWallBox(scene, 'div_west_3', -17, 2.0, 12.2, 0.3, 4.0, 8.0, mats.wallHall);
+    this.addWallBox(scene, 'div_east_1', 17, 2.0, -11.5, 0.3, 4.0, 8.8, mats.wallHall);
+    this.addWallBox(scene, 'div_east_2', 17, 2.0, -0.5, 0.3, 4.0, 8.8, mats.wallHall);
+    this.addWallBox(scene, 'div_east_3', 17, 2.0, 10.5, 0.3, 4.0, 7.6, mats.wallHall);
+
+    // Room cross-walls
+    this.addWallBox(scene, 'cross_admin', -8, 2.0, -12.6, 0.3, 4.0, 5.2, mats.wallWood);
+    this.addWallBox(scene, 'cross_sec', 9, 2.0, -12.6, 0.3, 4.0, 5.2, mats.wallLab);
+    this.addWallBox(scene, 'cross_eng_ee', -24, 2.0, -1.0, 13.5, 4.0, 0.3, mats.wallLab);
+    this.addWallBox(scene, 'cross_comp_fac', 24, 2.0, -0.5, 13.5, 4.0, 0.3, mats.wallLab);
+    this.addWallBox(scene, 'cross_fac_clinic', 24, 2.0, 10.0, 13.5, 4.0, 0.3, mats.wallHall);
+
+    // Environmental furniture & architectural storytelling
+    this.buildFurniture(scene);
+
+    // Working Service Elevator, Walkable West Courtyard Staircase, 2F Terrace & Enhanced Surroundings
+    this.buildElevatorAndTerrace(scene);
+    this.buildCourtyardStaircase(scene);
+    this.buildCampusSurroundings(scene);
+    this.buildUploadedProps(scene);
+
+    // Cropped wood door texture from user asset (removes white studio edges cleanly)
+    const woodDoorTex = this.createCroppedTexture(
+      scene,
+      'asset_wood_door_tex',
+      '/assets/aistudio/image_00a2ed11.png',
+      { sx: 0.30, sy: 0.09, sw: 0.355, sh: 0.83 },
+      512,
+      1024,
+      '#3f2d22',
+    );
+    const woodDoorFaceMat = new PBRMaterial('asset_wood_door_face_mat', scene);
+    woodDoorFaceMat.albedoTexture = woodDoorTex;
+    woodDoorFaceMat.roughness = 0.56;
+    woodDoorFaceMat.metallic = 0.14;
+    this.customAssets.push(woodDoorFaceMat);
+
+    // Doors with hinge pivots
+    for (const d of CAMPUS_DOORS) {
+      const pivot = new TransformNode(`door_pivot_${d.id}`, scene);
+      pivot.position.set(d.x - (Math.cos(d.rotationY) * d.width) / 2, d.y, d.z + (Math.sin(d.rotationY) * d.width) / 2);
+      pivot.rotation.y = d.rotationY;
+
+      const panel = MeshBuilder.CreateBox(`door_mesh_${d.id}`, { width: d.width, height: d.height, depth: 0.14 }, scene);
+      panel.parent = pivot;
+      panel.position.set(d.width / 2, d.height / 2, 0);
+      panel.material = d.isExit || d.requiresPower ? mats.doorMetal : mats.doorWood;
+
+      if (!d.isExit && !d.requiresPower) {
+        // Apply crisp upright wooden door face with silver lever handle & hinges on BOTH sides
+        for (const side of [-1, 1] as const) {
+          const face = MeshBuilder.CreatePlane(`door_face_${d.id}_${side}`, { width: d.width - 0.02, height: d.height - 0.02 }, scene);
+          face.parent = panel;
+          face.position.set(0, 0, side * 0.073);
+          face.rotation.y = side > 0 ? Math.PI : 0;
+          face.material = woodDoorFaceMat;
+        }
+      }
+
+      const handle = MeshBuilder.CreateBox(`door_knob_${d.id}`, { width: 0.12, height: 0.06, depth: 0.24 }, scene);
+      handle.parent = panel;
+      handle.position.set(d.width * 0.36, -0.1, 0);
+      handle.material = mats.generatorRust;
+
+      if (d.isExit) {
+        const exitSignMat = new PBRMaterial('exit_sign_mat', scene);
+        exitSignMat.emissiveColor = Color3.FromHexString('#dc2626');
+        const exitSign = MeshBuilder.CreateBox('exit_sign_box', { width: 1.4, height: 0.36, depth: 0.12 }, scene);
+        exitSign.position.set(d.x, d.height + 0.45, d.z - 0.15);
+        exitSign.material = exitSignMat;
+        this.exitBeaconLight = new PointLight('exit_beacon', new Vector3(d.x, d.height + 0.3, d.z - 1.2), scene);
+        this.exitBeaconLight.diffuse = Color3.FromHexString('#dc2626');
+        this.exitBeaconLight.intensity = 1.6;
+        this.exitBeaconLight.range = 10;
+      }
+
+      const cos = Math.abs(Math.cos(d.rotationY));
+      this.colliders.push({
+        minX: d.x - (cos > 0.5 ? d.width / 2 : 0.25),
+        maxX: d.x + (cos > 0.5 ? d.width / 2 : 0.25),
+        minY: 0,
+        maxY: d.height,
+        minZ: d.z - (cos > 0.5 ? 0.25 : d.width / 2),
+        maxZ: d.z + (cos > 0.5 ? 0.25 : d.width / 2),
+        doorId: d.id,
+      });
+
+      this.doors.set(d.id, {
+        id: d.id,
+        pivot,
+        open: false,
+        locked: d.locked,
+        targetAngle: d.rotationY,
+      });
+    }
+
+    // Hiding spots (lockers & reading desks)
+    for (const h of HIDING_SPOTS) {
+      if (h.kind === 'locker') {
+        const locker = MeshBuilder.CreateBox(`hide_${h.id}`, { width: 0.95, height: 2.15, depth: 0.65 }, scene);
+        locker.position.set(h.x, 1.075, h.z);
+        locker.rotation.y = h.rotationY;
+        locker.material = mats.lockerSteel;
+        locker.freezeWorldMatrix();
+        this.colliders.push({
+          minX: h.x - 0.52,
+          maxX: h.x + 0.52,
+          minY: 0,
+          maxY: 2.15,
+          minZ: h.z - 0.42,
+          maxZ: h.z + 0.42,
+        });
+      } else {
+        const deskTop = MeshBuilder.CreateBox(`hide_${h.id}`, { width: 2.2, height: 0.12, depth: 1.0 }, scene);
+        deskTop.position.set(h.x, 0.78, h.z);
+        deskTop.rotation.y = h.rotationY;
+        deskTop.material = mats.deskWood;
+        deskTop.freezeWorldMatrix();
+      }
+    }
+
+    // Interactive electrical stations
+    // 1. Electrical Engineering Lab circuit breaker panel
+    const panelMesh = MeshBuilder.CreateBox('station_circuit', { width: 1.4, height: 1.6, depth: 0.35 }, scene);
+    panelMesh.position.set(STATION_POSITIONS.circuitPanel.x, STATION_POSITIONS.circuitPanel.y, STATION_POSITIONS.circuitPanel.z);
+    panelMesh.material = mats.hazardStripe;
+    const circuitGlow = new PointLight('glow_circuit', new Vector3(STATION_POSITIONS.circuitPanel.x, 1.8, STATION_POSITIONS.circuitPanel.z - 0.8), scene);
+    circuitGlow.diffuse = Color3.FromHexString('#38bdf8');
+    circuitGlow.intensity = 1.0;
+    circuitGlow.range = 6;
+
+    // 2. Generator unit
+    const genMesh = MeshBuilder.CreateBox('station_generator', { width: 2.6, height: 1.5, depth: 1.4 }, scene);
+    genMesh.position.set(STATION_POSITIONS.generator.x, 0.75, STATION_POSITIONS.generator.z);
+    genMesh.material = mats.generatorRust;
+    const genGlow = new PointLight('glow_gen', new Vector3(STATION_POSITIONS.generator.x, 1.9, STATION_POSITIONS.generator.z), scene);
+    genGlow.diffuse = Color3.FromHexString('#f59e0b');
+    genGlow.intensity = 1.2;
+    genGlow.range = 7;
+
+    // 3. Wing breaker switches
+    for (const sw of [
+      { key: 'breakerNorth', pos: STATION_POSITIONS.breakerNorth },
+      { key: 'breakerEast', pos: STATION_POSITIONS.breakerEast },
+    ]) {
+      const box = MeshBuilder.CreateBox(`station_${sw.key}`, { width: 0.65, height: 0.9, depth: 0.25 }, scene);
+      box.position.set(sw.pos.x, sw.pos.y, sw.pos.z);
+      box.material = mats.hazardStripe;
+    }
+
+    // Collectible world items
+    for (const item of WORLD_ITEMS) {
+      const isCard = item.type.startsWith('keycard');
+      const isKey = item.type === 'exit_key';
+      const isNote = item.type === 'note';
+      const mesh = isCard || isNote
+        ? MeshBuilder.CreateBox(`item_${item.id}`, { width: isNote ? 0.32 : 0.28, height: 0.03, depth: isNote ? 0.42 : 0.18 }, scene)
+        : isKey
+          ? MeshBuilder.CreateTorus(`item_${item.id}`, { diameter: 0.28, thickness: 0.05 }, scene)
+          : MeshBuilder.CreateCylinder(`item_${item.id}`, { diameter: item.type === 'fuse' ? 0.14 : 0.26, height: 0.32 }, scene);
+      mesh.position.set(item.x, item.y, item.z);
+
+      const mat = new PBRMaterial(`item_mat_${item.id}`, scene);
+      mat.albedoColor = Color3.FromHexString(
+        isCard ? '#38bdf8' : isKey ? '#eab308' : item.type === 'fuse' ? '#f97316' : item.type === 'medkit' ? '#ef4444' : isNote ? '#e5dcc5' : '#22c55e',
+      );
+      mat.emissiveColor = mat.albedoColor.scale(0.55);
+      mat.roughness = 0.32;
+      mat.metallic = isKey ? 0.85 : 0.2;
+      mesh.material = mat;
+
+      let light: PointLight | null = null;
+      if (isCard || isKey || item.type === 'fuse') {
+        light = new PointLight(`item_lt_${item.id}`, new Vector3(item.x, item.y + 0.35, item.z), scene);
+        light.diffuse = mat.albedoColor;
+        light.intensity = 0.45;
+        light.range = 4.0;
+      }
+
+      this.items.set(item.id, { id: item.id, mesh, light, collected: false });
+    }
+  }
+
+  private buildFurniture(scene: Scene): void {
+    const mats = this.materials!;
+    const addDesk = (name: string, x: number, z: number, w = 1.6, d = 0.8) => {
+      this.addWallBox(scene, name, x, 0.4, z, w, 0.8, d, mats.deskWood, true);
+    };
+
+    // Engineering classroom desks
+    addDesk('eng_d1', -25.2, -6.0, 2.0, 0.9);
+    addDesk('eng_d2', -22.2, -8.2, 1.8, 0.8);
+    addDesk('eng_d3', -22.2, -3.5, 1.8, 0.8);
+
+    // EE Lab workbenches
+    addDesk('ee_b1', -24.5, 6.2, 2.4, 1.0);
+    addDesk('ee_b2', -21.8, 3.5, 1.8, 0.9);
+
+    // Computer lab rows
+    addDesk('comp_r1', 24.5, -6.5, 2.6, 0.9);
+    addDesk('comp_r2', 24.5, -3.2, 2.6, 0.9);
+
+    // Administration desk
+    addDesk('admin_d1', -17.0, -16.8, 2.4, 1.0);
+
+    // Security office console
+    addDesk('sec_d1', 17.0, -17.2, 2.4, 0.9);
+
+    // Clinic examination table
+    addDesk('clinic_bed', 24.0, 14.8, 2.2, 1.0);
+
+    // Library bookshelves
+    this.addWallBox(scene, 'lib_shelf_1', -13.0, 1.4, 15.0, 0.55, 2.8, 4.2, mats.wallWood, true);
+    this.addWallBox(scene, 'lib_shelf_2', -7.2, 1.4, 15.0, 0.55, 2.8, 4.2, mats.wallWood, true);
+
+    // Canteen dining tables
+    addDesk('cant_t1', 8.5, 16.5, 2.6, 1.1);
+    addDesk('cant_t2', 3.5, 18.8, 2.2, 1.0);
+
+    // Storage shelves
+    addDesk('stor_r1', -24.5, 17.5, 2.2, 0.9);
+  }
+
+  private createSignTexture(scene: Scene, name: string, label: string, sub: string, bg: string, accent: string): DynamicTexture {
+    const tex = new DynamicTexture(name, { width: 512, height: 128 }, scene, true);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 512, 128);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 6;
+    ctx.strokeRect(8, 8, 496, 112);
+    ctx.fillStyle = '#f1f5f9';
+    ctx.font = 'bold 42px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, 256, 62);
+    ctx.fillStyle = accent;
+    ctx.font = '600 24px monospace';
+    ctx.fillText(sub, 256, 100);
+    tex.update();
+    return tex;
+  }
+
+  private createCroppedTexture(
+    scene: Scene,
+    name: string,
+    url: string,
+    crop: { sx: number; sy: number; sw: number; sh: number },
+    width: number,
+    height: number,
+    fallbackHex = '#1f2329',
+  ): DynamicTexture {
+    const tex = new DynamicTexture(name, { width, height }, scene, true);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+    ctx.fillStyle = fallbackHex;
+    ctx.fillRect(0, 0, width, height);
+    tex.update();
+
+    const img = new Image();
+    img.onload = () => {
+      if (this.disposed) return;
+      try {
+        const sx = Math.max(0, Math.floor(img.naturalWidth * crop.sx));
+        const sy = Math.max(0, Math.floor(img.naturalHeight * crop.sy));
+        const sw = Math.max(1, Math.floor(img.naturalWidth * crop.sw));
+        const sh = Math.max(1, Math.floor(img.naturalHeight * crop.sh));
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, width, height);
+        tex.update();
+      } catch {
+        // Keep fallback color if draw fails
+      }
+    };
+    img.src = url;
+    this.customAssets.push(tex);
+    return tex;
+  }
+
+  private createNoticeBoardTexture(scene: Scene, name: string): DynamicTexture {
+    const tex = new DynamicTexture(name, { width: 512, height: 256 }, scene, true);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+    ctx.fillStyle = '#573d29';
+    ctx.fillRect(0, 0, 512, 256);
+    const papers = [
+      { x: 24, y: 24, w: 120, h: 150, c: '#e8e0cf', t: 'BSEE 1B' },
+      { x: 168, y: 36, w: 145, h: 120, c: '#d8e4ea', t: 'LAB SCHED' },
+      { x: 342, y: 22, w: 135, h: 165, c: '#f2dec2', t: 'MIDNIGHT' },
+      { x: 112, y: 175, w: 120, h: 60, c: '#ead3d1', t: 'WARNING' },
+      { x: 265, y: 172, w: 150, h: 66, c: '#e2e8e0', t: 'EXIT MAP' },
+    ];
+    for (const p of papers) {
+      ctx.fillStyle = p.c;
+      ctx.fillRect(p.x, p.y, p.w, p.h);
+      ctx.fillStyle = '#991b1b';
+      ctx.beginPath();
+      ctx.arc(p.x + p.w / 2, p.y + 10, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#1f2937';
+      ctx.font = 'bold 14px monospace';
+      ctx.fillText(p.t, p.x + 12, p.y + 38);
+      ctx.fillStyle = 'rgba(31,41,55,0.4)';
+      for (let ly = 54; ly < p.h - 14; ly += 14) {
+        ctx.fillRect(p.x + 12, p.y + ly, p.w - 24, 3);
+      }
+    }
+    tex.update();
+    return tex;
+  }
+
+  private buildElevatorAndTerrace(scene: Scene): void {
+    const mats = this.materials!;
+    const ec = ELEVATOR_CONFIG;
+    const tb = UPPER_TERRACE_BOUNDS;
+    const shMinX = ec.centerX - ec.width / 2;
+    const shMaxX = ec.centerX + ec.width / 2;
+    const shMinZ = ec.centerZ - ec.depth / 2;
+    const shMaxZ = ec.centerZ + ec.depth / 2;
+
+    const steelDark = new PBRMaterial('elev_steel_dark', scene);
+    steelDark.albedoColor = Color3.FromHexString('#2b3138');
+    steelDark.metallic = 0.85;
+    steelDark.roughness = 0.34;
+
+    const steelDoorMat = new PBRMaterial('elev_steel_door', scene);
+    steelDoorMat.albedoColor = Color3.FromHexString('#6b7280');
+    steelDoorMat.metallic = 0.9;
+    steelDoorMat.roughness = 0.28;
+
+    // Uploaded brushed steel elevator doors, textured metallic cab walls & illuminated button console
+    const elevDoorLeftTex = this.createCroppedTexture(
+      scene,
+      'asset_elev_door_l',
+      '/assets/aistudio/image_08a368a6.png',
+      { sx: 0.358, sy: 0.08, sw: 0.148, sh: 0.9 },
+      256,
+      512,
+      '#7a8086',
+    );
+    const elevDoorRightTex = this.createCroppedTexture(
+      scene,
+      'asset_elev_door_r',
+      '/assets/aistudio/image_08a368a6.png',
+      { sx: 0.508, sy: 0.08, sw: 0.148, sh: 0.9 },
+      256,
+      512,
+      '#7a8086',
+    );
+    const elevWallTex = this.createCroppedTexture(
+      scene,
+      'asset_elev_wall',
+      '/assets/aistudio/image_08a368a6.png',
+      { sx: 0.0, sy: 0.05, sw: 0.22, sh: 0.9 },
+      512,
+      512,
+      '#4f5256',
+    );
+    const elevConsoleTex = this.createCroppedTexture(
+      scene,
+      'asset_elev_console',
+      '/assets/aistudio/image_08a368a6.png',
+      { sx: 0.66, sy: 0.2, sw: 0.095, sh: 0.55 },
+      128,
+      512,
+      '#26292e',
+    );
+    const elevDoorLeftMat = new PBRMaterial('asset_elev_door_l_mat', scene);
+    elevDoorLeftMat.albedoTexture = elevDoorLeftTex;
+    elevDoorLeftMat.metallic = 0.86;
+    elevDoorLeftMat.roughness = 0.26;
+    const elevDoorRightMat = new PBRMaterial('asset_elev_door_r_mat', scene);
+    elevDoorRightMat.albedoTexture = elevDoorRightTex;
+    elevDoorRightMat.metallic = 0.86;
+    elevDoorRightMat.roughness = 0.26;
+    const elevWallPanelMat = new PBRMaterial('asset_elev_wall_mat', scene);
+    elevWallPanelMat.albedoTexture = elevWallTex;
+    elevWallPanelMat.metallic = 0.72;
+    elevWallPanelMat.roughness = 0.34;
+    const elevConsoleMat = new PBRMaterial('asset_elev_console_mat', scene);
+    elevConsoleMat.albedoTexture = elevConsoleTex;
+    elevConsoleMat.emissiveTexture = elevConsoleTex;
+    elevConsoleMat.emissiveColor = Color3.FromHexString('#ffffff').scale(0.55);
+    this.customAssets.push(elevDoorLeftMat, elevDoorRightMat, elevWallPanelMat, elevConsoleMat);
+
+    const railMat = new PBRMaterial('terrace_rail_mat', scene);
+    railMat.albedoColor = Color3.FromHexString('#22272c');
+    railMat.metallic = 0.82;
+    railMat.roughness = 0.42;
+
+    // --- 2ND FLOOR COURTYARD TERRACE SLAB (split around elevator shaft opening) ---
+    const addTerraceSlab = (id: string, x0: number, x1: number, z0: number, z1: number) => {
+      const slab = MeshBuilder.CreateBox(`terrace_floor_${id}`, { width: x1 - x0, height: 0.2, depth: z1 - z0 }, scene);
+      slab.position.set((x0 + x1) / 2, tb.floorY - 0.1, (z0 + z1) / 2);
+      slab.material = mats.floorConcrete;
+      slab.receiveShadows = true;
+      slab.freezeWorldMatrix();
+    };
+    addTerraceSlab('w', tb.minX, shMinX, tb.minZ, tb.maxZ);
+    addTerraceSlab('e', shMaxX, tb.maxX, tb.minZ, tb.maxZ);
+    addTerraceSlab('n', shMinX, shMaxX, shMaxZ, tb.maxZ);
+    addTerraceSlab('s', shMinX, shMaxX, tb.minZ, shMinZ);
+
+    // 2F Terrace safety railings (leaving stair top opening at x: -9.8..-7.4 along north edge)
+    const addRailingRun = (name: string, x0: number, x1: number, z0: number, z1: number, collide = true) => {
+      const isX = Math.abs(x1 - x0) >= Math.abs(z1 - z0);
+      const len = isX ? Math.abs(x1 - x0) : Math.abs(z1 - z0);
+      const cx = (x0 + x1) / 2;
+      const cz = (z0 + z1) / 2;
+      const topRail = MeshBuilder.CreateBox(`${name}_top`, { width: isX ? len : 0.08, height: 0.07, depth: isX ? 0.08 : len }, scene);
+      topRail.position.set(cx, tb.floorY + 1.05, cz);
+      topRail.material = railMat;
+      topRail.freezeWorldMatrix();
+      const midRail = MeshBuilder.CreateBox(`${name}_mid`, { width: isX ? len : 0.05, height: 0.05, depth: isX ? 0.05 : len }, scene);
+      midRail.position.set(cx, tb.floorY + 0.55, cz);
+      midRail.material = railMat;
+      midRail.freezeWorldMatrix();
+      const posts = Math.max(2, Math.floor(len / 2.2) + 1);
+      for (let i = 0; i < posts; i++) {
+        const t = posts === 1 ? 0.5 : i / (posts - 1);
+        const post = MeshBuilder.CreateBox(`${name}_p${i}`, { width: 0.08, height: 1.08, depth: 0.08 }, scene);
+        post.position.set(x0 + (x1 - x0) * t, tb.floorY + 0.54, z0 + (z1 - z0) * t);
+        post.material = railMat;
+        post.freezeWorldMatrix();
+      }
+      if (collide) {
+        this.colliders.push({
+          minX: Math.min(x0, x1) - 0.14,
+          maxX: Math.max(x0, x1) + 0.14,
+          minY: tb.floorY,
+          maxY: tb.floorY + 1.4,
+          minZ: Math.min(z0, z1) - 0.14,
+          maxZ: Math.max(z0, z1) + 0.14,
+        });
+      }
+    };
+    // North courtyard overlook railing (gap at -9.8..-7.4 connects to West Courtyard Staircase)
+    addRailingRun('rail_2f_n1', tb.minX, -9.8, tb.maxZ, tb.maxZ);
+    addRailingRun('rail_2f_n2', -7.4, tb.maxX, tb.maxZ, tb.maxZ);
+    // West, East, and South terrace edges
+    addRailingRun('rail_2f_w', tb.minX, tb.minX, tb.minZ, tb.maxZ);
+    addRailingRun('rail_2f_e', tb.maxX, tb.maxX, tb.minZ, tb.maxZ);
+    addRailingRun('rail_2f_s', tb.minX, tb.maxX, tb.minZ, tb.minZ);
+
+    // Subtle warm terrace string/pendant lights so upper deck reads clearly during storm
+    for (const lx of [-8.2, -1.5, 4.2, 9.0]) {
+      const lamp = new PointLight(`terrace_lt_${lx}`, new Vector3(lx, tb.floorY + 2.8, -14.2), scene);
+      lamp.diffuse = Color3.FromHexString('#e5be8a');
+      lamp.intensity = 0.72;
+      lamp.range = 12;
+      const bulb = MeshBuilder.CreateSphere(`terrace_bulb_${lx}`, { diameter: 0.2 }, scene);
+      bulb.position.set(lx, tb.floorY + 2.95, -14.2);
+      const bMat = new PBRMaterial(`terrace_bmat_${lx}`, scene);
+      bMat.emissiveColor = Color3.FromHexString('#f5c97a');
+      bulb.material = bMat;
+      const post = MeshBuilder.CreateCylinder(`terrace_post_${lx}`, { diameter: 0.09, height: 3.0 }, scene);
+      post.position.set(lx, tb.floorY + 1.5, -14.2);
+      post.material = railMat;
+    }
+
+    // --- VERTICAL ELEVATOR SHAFT FRAME (spans Ground y=0 -> Upper Ceiling y=7.8) ---
+    const shaftH = ec.upperY + ec.height + 0.5;
+    // Left, Right, Back solid shaft walls (both floors)
+    const addShaftWall = (id: string, x: number, z: number, w: number, d: number) => {
+      const wall = MeshBuilder.CreateBox(`elev_shaft_${id}`, { width: w, height: shaftH, depth: d }, scene);
+      wall.position.set(x, shaftH / 2, z);
+      wall.material = steelDark;
+      wall.freezeWorldMatrix();
+      this.colliders.push({
+        minX: x - w / 2,
+        maxX: x + w / 2,
+        minY: 0,
+        maxY: shaftH,
+        minZ: z - d / 2,
+        maxZ: z + d / 2,
+      });
+    };
+    addShaftWall('west', shMinX - 0.12, ec.centerZ, 0.24, ec.depth + 0.24);
+    addShaftWall('east', shMaxX + 0.12, ec.centerZ, 0.24, ec.depth + 0.24);
+    addShaftWall('back', ec.centerX, shMinZ - 0.12, ec.width + 0.24, 0.24);
+
+    // Shaft top roof cap
+    const shaftCap = MeshBuilder.CreateBox('elev_shaft_cap', { width: ec.width + 0.5, height: 0.3, depth: ec.depth + 0.5 }, scene);
+    shaftCap.position.set(ec.centerX, shaftH, ec.centerZ);
+    shaftCap.material = steelDark;
+    shaftCap.freezeWorldMatrix();
+
+    // Vertical hoist cables visible inside the shaft
+    for (const cx of [-0.55, 0.55]) {
+      const cable = MeshBuilder.CreateCylinder(`elev_cable_${cx}`, { diameter: 0.04, height: shaftH }, scene);
+      cable.position.set(ec.centerX + cx, shaftH / 2, ec.centerZ - 0.65);
+      cable.material = steelDoorMat;
+      cable.freezeWorldMatrix();
+    }
+
+    // Front portal jambs + floor door headers + sliding landing doors + call buttons on G & 2F
+    for (const fl of [0, 1] as const) {
+      const baseY = fl === 0 ? ec.groundY : ec.upperY;
+      // Left & Right front jamb walls framing the doorway
+      const jambW = (ec.width - ec.doorWidth) / 2;
+      for (const side of [-1, 1] as const) {
+        const jx = ec.centerX + side * (ec.doorWidth / 2 + jambW / 2);
+        const jamb = MeshBuilder.CreateBox(`elev_jamb_${fl}_${side}`, { width: jambW + 0.15, height: ec.height, depth: 0.24 }, scene);
+        jamb.position.set(jx, baseY + ec.height / 2, ec.doorZ);
+        jamb.material = steelDark;
+        jamb.freezeWorldMatrix();
+        this.colliders.push({
+          minX: jx - jambW / 2 - 0.08,
+          maxX: jx + jambW / 2 + 0.08,
+          minY: baseY,
+          maxY: baseY + ec.height,
+          minZ: ec.doorZ - 0.14,
+          maxZ: ec.doorZ + 0.14,
+        });
+      }
+      // Header lintel above doorway
+      const lintelH = ec.height - ec.doorHeight;
+      const lintel = MeshBuilder.CreateBox(`elev_lintel_${fl}`, { width: ec.width + 0.24, height: lintelH, depth: 0.26 }, scene);
+      lintel.position.set(ec.centerX, baseY + ec.doorHeight + lintelH / 2, ec.doorZ);
+      lintel.material = steelDark;
+      lintel.freezeWorldMatrix();
+
+      // Floor indicator sign above elevator door
+      const signTex = this.createSignTexture(
+        scene,
+        `elev_sign_tex_${fl}`,
+        'SERVICE LIFT',
+        fl === 0 ? 'G · LOBBY  ⇄  2F TERRACE' : '2F · TERRACE  ⇄  G LOBBY',
+        '#11161d',
+        '#f59e0b',
+      );
+      const signMat = new PBRMaterial(`elev_sign_mat_${fl}`, scene);
+      signMat.albedoTexture = signTex;
+      signMat.emissiveTexture = signTex;
+      signMat.emissiveColor = Color3.FromHexString('#ffffff').scale(0.55);
+      const signPlane = MeshBuilder.CreatePlane(`elev_sign_${fl}`, { width: 1.85, height: 0.46 }, scene);
+      signPlane.position.set(ec.centerX, baseY + ec.doorHeight + 0.34, ec.doorZ + 0.16);
+      signPlane.rotation.y = Math.PI;
+      signPlane.material = signMat;
+
+      // Exterior illuminated button console (matching user's elevator asset)
+      const extConsole = MeshBuilder.CreatePlane(`elev_ext_console_${fl}`, { width: 0.36, height: 1.65 }, scene);
+      extConsole.position.set(ec.centerX - ec.doorWidth / 2 - 0.24, baseY + 1.28, ec.doorZ + 0.14);
+      extConsole.rotation.y = Math.PI;
+      extConsole.material = elevConsoleMat;
+
+      // Exterior call button housing + glowing amber lamp
+      const callPos = fl === 0 ? ec.groundCallPos : ec.upperCallPos;
+      const callBox = MeshBuilder.CreateBox(`elev_call_${fl}`, { width: 0.22, height: 0.36, depth: 0.1 }, scene);
+      callBox.position.set(callPos.x, callPos.y, callPos.z);
+      callBox.material = steelDark;
+      const indMat = new PBRMaterial(`elev_ind_${fl}`, scene);
+      indMat.albedoColor = Color3.FromHexString('#f59e0b');
+      indMat.emissiveColor = Color3.FromHexString(fl === 0 ? '#22c55e' : '#f59e0b');
+      const btn = MeshBuilder.CreateCylinder(`elev_btn_${fl}`, { diameter: 0.08, height: 0.06 }, scene);
+      btn.rotation.x = Math.PI / 2;
+      btn.position.set(callPos.x, callPos.y, callPos.z + 0.06);
+      btn.material = indMat;
+      if (fl === 0) this.elevatorIndicatorMats.ground = indMat;
+      else this.elevatorIndicatorMats.upper = indMat;
+
+      // Landing double sliding doors with brushed stainless steel faces
+      const halfDoorW = ec.doorWidth / 2;
+      const leftDoor = MeshBuilder.CreateBox(`elev_ldoor_l_${fl}`, { width: halfDoorW, height: ec.doorHeight, depth: 0.08 }, scene);
+      leftDoor.position.set(ec.centerX - halfDoorW / 2, baseY + ec.doorHeight / 2, ec.doorZ + 0.04);
+      leftDoor.material = steelDoorMat;
+      const leftFace = MeshBuilder.CreatePlane(`elev_ldoor_lf_${fl}`, { width: halfDoorW, height: ec.doorHeight }, scene);
+      leftFace.parent = leftDoor;
+      leftFace.position.z = 0.044;
+      leftFace.rotation.y = Math.PI;
+      leftFace.material = elevDoorLeftMat;
+
+      const rightDoor = MeshBuilder.CreateBox(`elev_ldoor_r_${fl}`, { width: halfDoorW, height: ec.doorHeight, depth: 0.08 }, scene);
+      rightDoor.position.set(ec.centerX + halfDoorW / 2, baseY + ec.doorHeight / 2, ec.doorZ + 0.04);
+      rightDoor.material = steelDoorMat;
+      const rightFace = MeshBuilder.CreatePlane(`elev_ldoor_rf_${fl}`, { width: halfDoorW, height: ec.doorHeight }, scene);
+      rightFace.parent = rightDoor;
+      rightFace.position.z = 0.044;
+      rightFace.rotation.y = Math.PI;
+      rightFace.material = elevDoorRightMat;
+
+      this.elevatorLandingDoors[fl] = { left: leftDoor, right: rightDoor };
+
+      // Dynamic shaft doorway collider (passable only when cab is docked at this floor and open)
+      this.colliders.push({
+        minX: ec.centerX - ec.doorWidth / 2,
+        maxX: ec.centerX + ec.doorWidth / 2,
+        minY: baseY,
+        maxY: baseY + ec.doorHeight,
+        minZ: ec.doorZ - 0.12,
+        maxZ: ec.doorZ + 0.12,
+        elevatorFloor: fl,
+      });
+    }
+
+    // --- MOVING ELEVATOR CAB ---
+    const cab = new TransformNode('elevator_cab', scene);
+    cab.position.set(ec.centerX, ec.groundY, ec.centerZ);
+    this.elevatorCab = cab;
+
+    const cabFloor = MeshBuilder.CreateBox('elev_cab_floor', { width: ec.width - 0.08, height: 0.14, depth: ec.depth - 0.08 }, scene);
+    cabFloor.parent = cab;
+    cabFloor.position.set(0, -0.07, 0);
+    cabFloor.material = mats.floorMetal;
+
+    const cabCeil = MeshBuilder.CreateBox('elev_cab_ceil', { width: ec.width - 0.08, height: 0.12, depth: ec.depth - 0.08 }, scene);
+    cabCeil.parent = cab;
+    cabCeil.position.set(0, ec.height - 0.12, 0);
+    cabCeil.material = steelDark;
+
+    // Ribbed metallic textured cab interior walls from user's elevator asset
+    const wLeft = MeshBuilder.CreateBox('elev_cab_w_l', { width: 0.08, height: ec.height - 0.16, depth: ec.depth - 0.12 }, scene);
+    wLeft.parent = cab;
+    wLeft.position.set(-ec.width / 2 + 0.08, (ec.height - 0.16) / 2, 0);
+    wLeft.material = elevWallPanelMat;
+    const wRight = wLeft.clone('elev_cab_w_r');
+    wRight.parent = cab;
+    wRight.position.x = ec.width / 2 - 0.08;
+    const wBack = MeshBuilder.CreateBox('elev_cab_w_b', { width: ec.width - 0.12, height: ec.height - 0.16, depth: 0.08 }, scene);
+    wBack.parent = cab;
+    wBack.position.set(0, (ec.height - 0.16) / 2, -ec.depth / 2 + 0.08);
+    wBack.material = elevWallPanelMat;
+
+    // Interior stainless handrail
+    const rail = MeshBuilder.CreateCylinder('elev_cab_rail', { diameter: 0.055, height: ec.width - 0.5 }, scene);
+    rail.rotation.z = Math.PI / 2;
+    rail.parent = cab;
+    rail.position.set(0, 0.96, -ec.depth / 2 + 0.2);
+    rail.material = steelDoorMat;
+
+    // Interior button control panel displaying illuminated elevator console
+    const panel = MeshBuilder.CreateBox('elev_cab_panel', { width: 0.24, height: 1.35, depth: 0.08 }, scene);
+    panel.parent = cab;
+    panel.position.set(-ec.width / 2 + 0.18, 1.26, ec.depth / 2 - 0.34);
+    panel.material = steelDark;
+    const panelFace = MeshBuilder.CreatePlane('elev_cab_panel_face', { width: 0.22, height: 1.3 }, scene);
+    panelFace.parent = panel;
+    panelFace.position.set(0.125, 0, 0);
+    panelFace.rotation.y = -Math.PI / 2;
+    panelFace.material = elevConsoleMat;
+
+    // Warm flickering cab light
+    const cabLight = new PointLight('elev_cab_light', new Vector3(0, ec.height - 0.35, 0), scene);
+    cabLight.parent = cab;
+    cabLight.diffuse = Color3.FromHexString('#ffd093');
+    cabLight.intensity = 1.6;
+    cabLight.range = 6.5;
+    this.elevatorCabLight = cabLight;
+
+    const cabLampMesh = MeshBuilder.CreateBox('elev_cab_lamp', { width: 0.95, height: 0.06, depth: 0.28 }, scene);
+    cabLampMesh.parent = cab;
+    cabLampMesh.position.set(0, ec.height - 0.18, 0);
+    const lampMat = new PBRMaterial('elev_lamp_mat', scene);
+    lampMat.emissiveColor = Color3.FromHexString('#ffd093').scale(0.8);
+    cabLampMesh.material = lampMat;
+
+    // Cab sliding double doors with brushed steel faces
+    const halfDW = ec.doorWidth / 2;
+    const cLeft = MeshBuilder.CreateBox('elev_cdoor_l', { width: halfDW, height: ec.doorHeight - 0.05, depth: 0.06 }, scene);
+    cLeft.parent = cab;
+    cLeft.position.set(-halfDW / 2, ec.doorHeight / 2, ec.depth / 2 - 0.09);
+    cLeft.material = steelDoorMat;
+    const cLeftFace = MeshBuilder.CreatePlane('elev_cdoor_lf', { width: halfDW, height: ec.doorHeight - 0.05 }, scene);
+    cLeftFace.parent = cLeft;
+    cLeftFace.position.z = -0.033;
+    cLeftFace.material = elevDoorLeftMat;
+
+    const cRight = MeshBuilder.CreateBox('elev_cdoor_r', { width: halfDW, height: ec.doorHeight - 0.05, depth: 0.06 }, scene);
+    cRight.parent = cab;
+    cRight.position.set(halfDW / 2, ec.doorHeight / 2, ec.depth / 2 - 0.09);
+    cRight.material = steelDoorMat;
+    const cRightFace = MeshBuilder.CreatePlane('elev_cdoor_rf', { width: halfDW, height: ec.doorHeight - 0.05 }, scene);
+    cRightFace.parent = cRight;
+    cRightFace.position.z = -0.033;
+    cRightFace.material = elevDoorRightMat;
+
+    this.elevatorCabDoors = { left: cLeft, right: cRight };
+  }
+
+  private buildCourtyardStaircase(scene: Scene): void {
+    const mats = this.materials!;
+    const sc = STAIRCASE_CONFIG;
+
+    // Smooth modern pale-concrete finish sampled from user's staircase reference
+    const stairConcreteTex = this.createCroppedTexture(
+      scene,
+      'asset_stair_concrete_tex',
+      '/assets/aistudio/image_9ee1a9c4.png',
+      { sx: 0.35, sy: 0.56, sw: 0.3, sh: 0.34 },
+      512,
+      512,
+      '#9ca0a2',
+    );
+    const stairConcreteMat = new PBRMaterial('asset_stair_concrete_mat', scene);
+    stairConcreteMat.albedoTexture = stairConcreteTex;
+    stairConcreteMat.roughness = 0.62;
+    stairConcreteMat.metallic = 0.06;
+
+    const stairGlassMat = new PBRMaterial('asset_stair_glass_mat', scene);
+    stairGlassMat.albedoColor = Color3.FromHexString('#9db8cc');
+    stairGlassMat.alpha = 0.32;
+    stairGlassMat.roughness = 0.08;
+    stairGlassMat.metallic = 0.28;
+
+    const woodRailMat = new PBRMaterial('asset_stair_wood_rail', scene);
+    woodRailMat.albedoColor = Color3.FromHexString('#4b3526');
+    woodRailMat.roughness = 0.48;
+    woodRailMat.metallic = 0.1;
+
+    this.customAssets.push(stairConcreteMat, stairGlassMat, woodRailMat);
+
+    const steelMat = new PBRMaterial('stair_steel_mat', scene);
+    steelMat.albedoColor = Color3.FromHexString('#252a30');
+    steelMat.metallic = 0.8;
+    steelMat.roughness = 0.4;
+
+    const stepLightMat = new PBRMaterial('stair_step_light', scene);
+    stepLightMat.emissiveColor = Color3.FromHexString('#f59e0b').scale(0.9);
+    stepLightMat.albedoColor = Color3.FromHexString('#fbbf24');
+
+    const dz = (sc.startZ - sc.endZ) / sc.steps;
+    const dy = (sc.upperY - sc.groundY) / sc.steps;
+
+    // Individual solid modern concrete treads & risers
+    for (let i = 0; i < sc.steps; i++) {
+      const zCenter = sc.startZ - (i + 0.5) * dz;
+      const topY = (i + 1) * dy;
+      const step = MeshBuilder.CreateBox(`stair_step_${i}`, { width: sc.width, height: dy + 0.08, depth: dz + 0.06 }, scene);
+      step.position.set(sc.centerX, topY - (dy + 0.08) / 2, zCenter);
+      step.material = stairConcreteMat;
+      step.receiveShadows = true;
+      step.freezeWorldMatrix();
+
+      if (i === 0 || i === sc.steps - 1) {
+        const nosing = MeshBuilder.CreateBox(`stair_nosing_${i}`, { width: sc.width - 0.04, height: 0.03, depth: 0.09 }, scene);
+        nosing.position.set(sc.centerX, topY + 0.015, zCenter + dz * 0.4);
+        nosing.material = mats.hazardStripe;
+        nosing.freezeWorldMatrix();
+      }
+      if (i % 4 === 1) {
+        const led = MeshBuilder.CreateBox(`stair_led_${i}`, { width: 0.06, height: 0.08, depth: 0.22 }, scene);
+        led.position.set(sc.centerX + sc.width / 2 - 0.06, topY + 0.2, zCenter);
+        led.material = stepLightMat;
+        led.freezeWorldMatrix();
+      }
+    }
+
+    // Top landing connecting staircase smoothly to 2nd Floor Terrace
+    const landW = sc.landingMaxX - sc.landingMinX;
+    const landD = sc.landingMaxZ - sc.landingMinZ;
+    const landX = (sc.landingMinX + sc.landingMaxX) / 2;
+    const landZ = (sc.landingMinZ + sc.landingMaxZ) / 2;
+    const landing = MeshBuilder.CreateBox('stair_top_landing', { width: landW, height: 0.22, depth: landD }, scene);
+    landing.position.set(landX, sc.upperY - 0.11, landZ);
+    landing.material = stairConcreteMat;
+    landing.receiveShadows = true;
+    landing.freezeWorldMatrix();
+
+    // Steel support columns under top landing
+    for (const [cx, cz] of [
+      [sc.landingMinX + 0.2, sc.landingMaxZ - 0.2],
+      [sc.landingMaxX - 0.2, sc.landingMaxZ - 0.2],
+    ]) {
+      const col = MeshBuilder.CreateCylinder(`stair_col_${cx}`, { diameter: 0.22, height: sc.upperY }, scene);
+      col.position.set(cx, sc.upperY / 2, cz);
+      col.material = steelMat;
+      col.freezeWorldMatrix();
+      this.colliders.push({ minX: cx - 0.16, maxX: cx + 0.16, minY: 0, maxY: sc.upperY, minZ: cz - 0.16, maxZ: cz + 0.16 });
+    }
+
+    // Concrete stringers, sleek transparent glass balustrade panels & warm wood top handrails
+    const run = sc.startZ - sc.endZ;
+    const rise = sc.upperY - sc.groundY;
+    const diagLen = Math.hypot(run, rise);
+    const pitchAngle = Math.atan2(rise, run);
+    const midZ = (sc.startZ + sc.endZ) / 2;
+    const midY = (sc.groundY + sc.upperY) / 2;
+
+    for (const side of [-1, 1] as const) {
+      const rx = sc.centerX + side * (sc.width / 2 + 0.06);
+      const stringer = MeshBuilder.CreateBox(`stair_str_${side}`, { width: 0.14, height: 0.36, depth: diagLen + 0.2 }, scene);
+      stringer.position.set(rx, midY - 0.12, midZ);
+      stringer.rotation.x = pitchAngle;
+      stringer.material = stairConcreteMat;
+      stringer.freezeWorldMatrix();
+
+      // Clear tempered glass side balustrade matching reference staircase
+      const glassPanel = MeshBuilder.CreateBox(`stair_glass_${side}`, { width: 0.04, height: 0.96, depth: diagLen }, scene);
+      glassPanel.position.set(rx, midY + 0.52, midZ);
+      glassPanel.rotation.x = pitchAngle;
+      glassPanel.material = stairGlassMat;
+      glassPanel.freezeWorldMatrix();
+
+      // Warm dark wood top handrail capping the glass
+      const rail = MeshBuilder.CreateBox(`stair_rail_${side}`, { width: 0.085, height: 0.075, depth: diagLen + 0.15 }, scene);
+      rail.position.set(rx, midY + 1.0, midZ);
+      rail.rotation.x = pitchAngle;
+      rail.material = woodRailMat;
+      rail.freezeWorldMatrix();
+
+      this.colliders.push({
+        minX: rx - 0.12,
+        maxX: rx + 0.12,
+        minY: 1.15,
+        maxY: sc.upperY + 1.4,
+        minZ: sc.endZ,
+        maxZ: sc.startZ,
+      });
+    }
+
+    // Illuminated sign at bottom of staircase guiding players to 2F
+    const stairTex = this.createSignTexture(scene, 'stair_sign_tex', 'STAIRS ↑ 2F', 'COURTYARD TERRACE', '#13171d', '#38bdf8');
+    const stairSignMat = new PBRMaterial('stair_sign_mat', scene);
+    stairSignMat.albedoTexture = stairTex;
+    stairSignMat.emissiveTexture = stairTex;
+    stairSignMat.emissiveColor = Color3.FromHexString('#e0f2fe').scale(0.5);
+    const stairSign = MeshBuilder.CreatePlane('stair_sign_plane', { width: 1.65, height: 0.42 }, scene);
+    stairSign.position.set(sc.centerX, 2.35, sc.startZ + 0.15);
+    stairSign.rotation.y = Math.PI;
+    stairSign.material = stairSignMat;
+    const signPost = MeshBuilder.CreateCylinder('stair_sign_post', { diameter: 0.07, height: 2.35 }, scene);
+    signPost.position.set(sc.centerX + sc.width / 2 + 0.15, 1.175, sc.startZ + 0.15);
+    signPost.material = steelMat;
+  }
+
+  private buildCampusSurroundings(scene: Scene): void {
+    const mats = this.materials!;
+
+    const ironMat = new PBRMaterial('surr_iron_mat', scene);
+    ironMat.albedoColor = Color3.FromHexString('#1e2328');
+    ironMat.metallic = 0.78;
+    ironMat.roughness = 0.48;
+
+    const barkMat = new PBRMaterial('surr_bark_mat', scene);
+    barkMat.albedoColor = Color3.FromHexString('#2f251e');
+    barkMat.roughness = 0.92;
+
+    const foliageMat = new PBRMaterial('surr_foliage_mat', scene);
+    foliageMat.albedoColor = Color3.FromHexString('#1c2a22');
+    foliageMat.roughness = 0.88;
+
+    const puddleMat = new PBRMaterial('surr_puddle_mat', scene);
+    puddleMat.albedoColor = Color3.FromHexString('#101822');
+    puddleMat.metallic = 0.45;
+    puddleMat.roughness = 0.05;
+    puddleMat.alpha = 0.72;
+
+    // 1. Courtyard wrought-iron lampposts with warm flickering sodium pools
+    const lamps = [
+      { x: -4.8, z: -6.2 },
+      { x: 4.8, z: -6.2 },
+      { x: -4.8, z: 6.2 },
+      { x: 4.8, z: 6.2 },
+    ];
+    lamps.forEach((lp, idx) => {
+      const pole = MeshBuilder.CreateCylinder(`lamp_pole_${idx}`, { diameterTop: 0.09, diameterBottom: 0.16, height: 3.9 }, scene);
+      pole.position.set(lp.x, 1.95, lp.z);
+      pole.material = ironMat;
+      pole.freezeWorldMatrix();
+      const head = MeshBuilder.CreateBox(`lamp_head_${idx}`, { width: 0.42, height: 0.34, depth: 0.42 }, scene);
+      head.position.set(lp.x, 4.02, lp.z);
+      const lMat = new PBRMaterial(`lamp_glow_${idx}`, scene);
+      lMat.emissiveColor = Color3.FromHexString('#f5b963').scale(0.95);
+      lMat.albedoColor = Color3.FromHexString('#fef3c7');
+      head.material = lMat;
+      const pt = new PointLight(`lamp_pt_${idx}`, new Vector3(lp.x, 3.8, lp.z), scene);
+      pt.diffuse = Color3.FromHexString('#f5b963');
+      pt.intensity = 1.45;
+      pt.range = 11;
+      this.zoneLights.push({
+        light: pt,
+        baseIntensity: 1.45,
+        flicker: idx === 1 || idx === 2,
+        indoor: false,
+        phase: idx * 2.1,
+      });
+    });
+
+    // 2. Reflective courtyard rainwater puddles catching lightning & lamppost reflections
+    const puddles = [
+      { x: 2.2, z: -3.2, sx: 2.6, sz: 1.8 },
+      { x: -2.6, z: 3.8, sx: 3.1, sz: 2.1 },
+      { x: 4.6, z: 1.6, sx: 2.4, sz: 1.6 },
+      { x: -1.4, z: -7.5, sx: 2.9, sz: 1.5 },
+      { x: 6.8, z: 7.4, sx: 2.5, sz: 2.0 },
+    ];
+    puddles.forEach((p, idx) => {
+      const disc = MeshBuilder.CreateDisc(`puddle_${idx}`, { radius: 1, tessellation: 18 }, scene);
+      disc.rotation.x = Math.PI / 2;
+      disc.scaling.set(p.sx, p.sz, 1);
+      disc.position.set(p.x, 0.012, p.z);
+      disc.material = puddleMat;
+      disc.freezeWorldMatrix();
+    });
+
+    // 3. Weathered courtyard benches
+    const benches = [
+      { x: 5.5, z: -2.8, rot: Math.PI / 2 },
+      { x: 5.5, z: 3.2, rot: Math.PI / 2 },
+      { x: -4.2, z: 8.6, rot: 0 },
+    ];
+    benches.forEach((b, idx) => {
+      const seat = MeshBuilder.CreateBox(`bench_seat_${idx}`, { width: 1.9, height: 0.1, depth: 0.55 }, scene);
+      seat.position.set(b.x, 0.48, b.z);
+      seat.rotation.y = b.rot;
+      seat.material = mats.deskWood;
+      seat.freezeWorldMatrix();
+      const back = MeshBuilder.CreateBox(`bench_back_${idx}`, { width: 1.9, height: 0.42, depth: 0.08 }, scene);
+      back.position.set(b.x + Math.sin(b.rot) * 0.24, 0.78, b.z + Math.cos(b.rot) * 0.24);
+      back.rotation.y = b.rot;
+      back.material = mats.deskWood;
+      back.freezeWorldMatrix();
+      const cos = Math.abs(Math.cos(b.rot));
+      this.colliders.push({
+        minX: b.x - (cos > 0.5 ? 0.95 : 0.3),
+        maxX: b.x + (cos > 0.5 ? 0.95 : 0.3),
+        minY: 0,
+        maxY: 1.0,
+        minZ: b.z - (cos > 0.5 ? 0.3 : 0.95),
+        maxZ: b.z + (cos > 0.5 ? 0.3 : 0.95),
+      });
+    });
+
+    // 4. Concrete planters & storm-swaying courtyard trees
+    const planters = [
+      { x: -5.2, z: -2.4, h: 4.8 },
+      { x: 8.2, z: -7.8, h: 5.4 },
+      { x: 8.2, z: 8.0, h: 5.0 },
+      { x: -3.2, z: 6.4, h: 4.4 },
+    ];
+    planters.forEach((pl, idx) => {
+      const bed = MeshBuilder.CreateBox(`planter_${idx}`, { width: 1.7, height: 0.48, depth: 1.7 }, scene);
+      bed.position.set(pl.x, 0.24, pl.z);
+      bed.material = mats.wallConcrete;
+      bed.freezeWorldMatrix();
+      this.colliders.push({
+        minX: pl.x - 0.85,
+        maxX: pl.x + 0.85,
+        minY: 0,
+        maxY: 0.9,
+        minZ: pl.z - 0.85,
+        maxZ: pl.z + 0.85,
+      });
+
+      const treeNode = new TransformNode(`tree_${idx}`, scene);
+      treeNode.position.set(pl.x, 0.45, pl.z);
+      const trunk = MeshBuilder.CreateCylinder(`trunk_${idx}`, { diameterTop: 0.22, diameterBottom: 0.42, height: pl.h * 0.6 }, scene);
+      trunk.parent = treeNode;
+      trunk.position.y = (pl.h * 0.6) / 2;
+      trunk.material = barkMat;
+
+      // Multi-layered dark canopy silhouettes swaying subtly in the thunderstorm wind
+      const canopyData = [
+        { x: 0, y: pl.h * 0.62, z: 0, d: 2.2 },
+        { x: 0.65, y: pl.h * 0.72, z: 0.3, d: 1.65 },
+        { x: -0.58, y: pl.h * 0.68, z: -0.35, d: 1.55 },
+      ];
+      canopyData.forEach((c, ci) => {
+        const puff = MeshBuilder.CreateSphere(`canopy_${idx}_${ci}`, { diameter: c.d, segments: 6 }, scene);
+        puff.parent = treeNode;
+        puff.position.set(c.x, c.y, c.z);
+        puff.scaling.set(1.15, 0.78, 1.05);
+        puff.material = foliageMat;
+      });
+      this.swayTrees.push({ node: treeNode, phase: idx * 1.7 });
+    });
+
+    // 5. Covered entrance awning extending from courtyard glass doors
+    const awning = MeshBuilder.CreateBox('entrance_awning', { width: 4.8, height: 0.22, depth: 2.2 }, scene);
+    awning.position.set(0, 3.05, -9.8);
+    awning.material = ironMat;
+    awning.freezeWorldMatrix();
+    for (const ax of [-2.1, 2.1]) {
+      const post = MeshBuilder.CreateCylinder(`awning_p_${ax}`, { diameter: 0.14, height: 3.0 }, scene);
+      post.position.set(ax, 1.5, -8.9);
+      post.material = ironMat;
+      post.freezeWorldMatrix();
+    }
+
+    // 6. Distant University Campus Skyline (visible above walls & during lightning flashes)
+    const skyBuildingMat = new PBRMaterial('sky_building_mat', scene);
+    skyBuildingMat.albedoColor = Color3.FromHexString('#12161d');
+    skyBuildingMat.roughness = 0.9;
+    const winGlowMat = new PBRMaterial('sky_win_glow', scene);
+    winGlowMat.emissiveColor = Color3.FromHexString('#d6a868').scale(0.35);
+
+    const skyline = [
+      { x: -24, z: 38, w: 18, h: 16, d: 10 },
+      { x: 0, z: 44, w: 14, h: 21, d: 12 }, // Distant campus clocktower
+      { x: 25, z: 36, w: 16, h: 15, d: 10 },
+      { x: -42, z: 6, w: 10, h: 14, d: 22 },
+      { x: 42, z: 4, w: 10, h: 16, d: 24 },
+      { x: 0, z: -34, w: 26, h: 12, d: 10 },
+    ];
+    skyline.forEach((b, idx) => {
+      const mesh = MeshBuilder.CreateBox(`sky_bldg_${idx}`, { width: b.w, height: b.h, depth: b.d }, scene);
+      mesh.position.set(b.x, b.h / 2 - 0.2, b.z);
+      mesh.material = skyBuildingMat;
+      mesh.freezeWorldMatrix();
+      // A few sparse warm window strips for realism
+      for (let wi = 0; wi < 3; wi++) {
+        const win = MeshBuilder.CreateBox(`sky_win_${idx}_${wi}`, { width: 1.4, height: 1.8, depth: 0.2 }, scene);
+        win.position.set(b.x + (wi - 1) * 3.8, b.h * 0.55 + (wi % 2) * 2.2, b.z - (b.z > 0 ? b.d / 2 + 0.08 : -b.d / 2 - 0.08));
+        win.material = winGlowMat;
+        win.freezeWorldMatrix();
+      }
+    });
+
+    // Distant silhouetted pine trees ringing outer campus grounds
+    for (let i = 0; i < 16; i++) {
+      const angle = (i / 16) * Math.PI * 2;
+      const dist = 34 + (i % 3) * 4;
+      const tx = Math.cos(angle) * dist;
+      const tz = Math.sin(angle) * dist;
+      const pine = MeshBuilder.CreateCylinder(`bg_pine_${i}`, { diameterTop: 0.2, diameterBottom: 3.4, height: 9 + (i % 4) * 2.5, tessellation: 6 }, scene);
+      pine.position.set(tx, 4.2, tz);
+      pine.material = foliageMat;
+      pine.freezeWorldMatrix();
+    }
+
+    // 7. Interior Corridor Storytelling: Overhead steel pipes, notice boards & baseboards
+    for (const side of [-1, 1] as const) {
+      const pipe = MeshBuilder.CreateCylinder(`hall_pipe_${side}`, { diameter: 0.14, height: 22 }, scene);
+      pipe.rotation.x = Math.PI / 2;
+      pipe.position.set(side * 16.4, 3.55, 0);
+      pipe.material = ironMat;
+      pipe.freezeWorldMatrix();
+    }
+    const boardTex = this.createNoticeBoardTexture(scene, 'campus_notice_tex');
+    const boardMat = new PBRMaterial('campus_notice_mat', scene);
+    boardMat.albedoTexture = boardTex;
+    boardMat.roughness = 0.78;
+    const noticeBoards = [
+      { x: -7.8, y: 1.65, z: -13.0, rot: Math.PI / 2 },
+      { x: -16.82, y: 1.65, z: 0.0, rot: Math.PI / 2 },
+      { x: 16.82, y: 1.65, z: -1.0, rot: -Math.PI / 2 },
+    ];
+    noticeBoards.forEach((nb, idx) => {
+      const board = MeshBuilder.CreateBox(`notice_board_${idx}`, { width: 2.1, height: 1.1, depth: 0.08 }, scene);
+      board.position.set(nb.x, nb.y, nb.z);
+      board.rotation.y = nb.rot;
+      board.material = boardMat;
+      board.freezeWorldMatrix();
+    });
+  }
+
+  private buildUploadedProps(scene: Scene): void {
+    const mats = this.materials!;
+
+    const frameWoodMat = new PBRMaterial('prop_frame_wood', scene);
+    frameWoodMat.albedoColor = Color3.FromHexString('#362419');
+    frameWoodMat.roughness = 0.52;
+    const frameTrimMat = new PBRMaterial('prop_frame_trim', scene);
+    frameTrimMat.albedoColor = Color3.FromHexString('#a38344');
+    frameTrimMat.metallic = 0.8;
+    frameTrimMat.roughness = 0.35;
+    const darkPlasticMat = new PBRMaterial('prop_tv_shell', scene);
+    darkPlasticMat.albedoColor = Color3.FromHexString('#1e2124');
+    darkPlasticMat.roughness = 0.65;
+    darkPlasticMat.metallic = 0.25;
+    const lightOakMat = new PBRMaterial('prop_chair_oak', scene);
+    lightOakMat.albedoColor = Color3.FromHexString('#b38b59');
+    lightOakMat.roughness = 0.55;
+    const darkSteelMat = new PBRMaterial('prop_chair_steel', scene);
+    darkSteelMat.albedoColor = Color3.FromHexString('#1c2026');
+    darkSteelMat.metallic = 0.8;
+    darkSteelMat.roughness = 0.38;
+
+    this.customAssets.push(frameWoodMat, frameTrimMat, darkPlasticMat, lightOakMat, darkSteelMat);
+
+    // 1. VINTAGE LEADED STAINED-GLASS WINDOWS (user asset image_45359dfe.png)
+    const winTex = this.createCroppedTexture(
+      scene,
+      'asset_window_tex',
+      '/assets/aistudio/image_45359dfe.png',
+      { sx: 0.048, sy: 0.072, sw: 0.904, sh: 0.875 },
+      512,
+      512,
+      '#465463',
+    );
+    const winMat = new PBRMaterial('asset_window_mat', scene);
+    winMat.albedoTexture = winTex;
+    winMat.emissiveTexture = winTex;
+    winMat.emissiveColor = Color3.FromHexString('#7ea5cc').scale(0.32);
+    winMat.roughness = 0.18;
+    winMat.metallic = 0.12;
+    this.customAssets.push(winMat);
+
+    const windows: Array<{ x: number; y: number; z: number; w: number; h: number; rot: number; doubleSided?: boolean }> = [
+      // Courtyard South Entrance facade windows flanking main glass doors and lobby portraits
+      { x: -5.7, y: 2.05, z: -11.0, w: 1.75, h: 1.85, rot: 0, doubleSided: true },
+      { x: 5.7, y: 2.05, z: -11.0, w: 1.75, h: 1.85, rot: 0, doubleSided: true },
+      // West outer wall windows (Engineering Classroom & EE Lab)
+      { x: -30.92, y: 2.1, z: -6.0, w: 2.1, h: 2.0, rot: -Math.PI / 2 },
+      { x: -30.92, y: 2.1, z: 6.0, w: 2.1, h: 2.0, rot: -Math.PI / 2 },
+      // East outer wall windows (Computer Lab & Faculty)
+      { x: 30.92, y: 2.1, z: -6.0, w: 2.1, h: 2.0, rot: Math.PI / 2 },
+      { x: 30.92, y: 2.1, z: 5.0, w: 2.1, h: 2.0, rot: Math.PI / 2 },
+      // Library north window
+      { x: -10.2, y: 2.15, z: 22.72, w: 2.2, h: 2.1, rot: 0 },
+    ];
+    windows.forEach((w, idx) => {
+      const box = MeshBuilder.CreateBox(`stained_win_frame_${idx}`, { width: w.w + 0.16, height: w.h + 0.16, depth: 0.14 }, scene);
+      box.position.set(w.x, w.y, w.z);
+      box.rotation.y = w.rot;
+      box.material = frameWoodMat;
+      box.freezeWorldMatrix();
+      const sides = w.doubleSided ? [-1, 1] : [1];
+      for (const s of sides) {
+        const pane = MeshBuilder.CreatePlane(`stained_win_pane_${idx}_${s}`, { width: w.w, height: w.h }, scene);
+        pane.parent = box;
+        pane.position.z = s * (w.doubleSided ? 0.2 : 0.08);
+        pane.rotation.y = s > 0 ? 0 : Math.PI;
+        pane.material = winMat;
+      }
+    });
+
+    // 2. BROKEN RETRO CRT TELEVISIONS (user asset image_57408484.png)
+    const tvTex = this.createCroppedTexture(
+      scene,
+      'asset_broken_tv_tex',
+      '/assets/aistudio/image_57408484.png',
+      { sx: 0.115, sy: 0.095, sw: 0.82, sh: 0.81 },
+      512,
+      384,
+      '#22282a',
+    );
+    const tvScreenMat = new PBRMaterial('asset_broken_tv_mat', scene);
+    tvScreenMat.albedoTexture = tvTex;
+    tvScreenMat.emissiveTexture = tvTex;
+    tvScreenMat.emissiveColor = Color3.FromHexString('#94b8c2').scale(0.32);
+    tvScreenMat.roughness = 0.22;
+    this.customAssets.push(tvScreenMat);
+
+    const tvLocations: Array<{ x: number; z: number; rot: number; standH: number }> = [
+      { x: -5.4, z: -14.2, rot: -Math.PI * 0.35, standH: 0.82 }, // Main Entrance Lobby (left from spawn)
+      { x: 16.0, z: -17.2, rot: Math.PI, standH: 0.82 }, // Security Office desk
+      { x: 11.8, z: 20.6, rot: Math.PI * 0.85, standH: 1.0 }, // Campus Canteen corner stand
+      { x: 27.6, z: 6.2, rot: Math.PI / 2, standH: 0.82 }, // Faculty Office
+    ];
+    tvLocations.forEach((loc, idx) => {
+      const root = new TransformNode(`broken_tv_${idx}`, scene);
+      root.position.set(loc.x, 0, loc.z);
+      root.rotation.y = loc.rot;
+
+      // Utility stand beneath TV (except Security Office which sits on existing console)
+      if (idx !== 1) {
+        const stand = MeshBuilder.CreateBox(`tv_stand_${idx}`, { width: 0.92, height: loc.standH, depth: 0.56 }, scene);
+        stand.parent = root;
+        stand.position.y = loc.standH / 2;
+        stand.material = darkPlasticMat;
+        this.colliders.push({
+          minX: loc.x - 0.48,
+          maxX: loc.x + 0.48,
+          minY: 0,
+          maxY: loc.standH + 0.65,
+          minZ: loc.z - 0.48,
+          maxZ: loc.z + 0.48,
+        });
+      }
+
+      // 3D CRT cabinet shell + shattered glass front screen plane
+      const cabY = loc.standH + 0.33;
+      const cabinet = MeshBuilder.CreateBox(`tv_cab_${idx}`, { width: 0.86, height: 0.64, depth: 0.52 }, scene);
+      cabinet.parent = root;
+      cabinet.position.y = cabY;
+      cabinet.material = darkPlasticMat;
+
+      const screen = MeshBuilder.CreatePlane(`tv_screen_${idx}`, { width: 0.82, height: 0.58 }, scene);
+      screen.parent = cabinet;
+      screen.position.z = 0.266;
+      screen.rotation.y = Math.PI;
+      screen.material = tvScreenMat;
+
+      // Faint eerie flickering CRT static glow spilling into the room
+      const glow = new PointLight(`tv_glow_${idx}`, new Vector3(0, 0, 0.7), scene);
+      glow.parent = cabinet;
+      glow.diffuse = Color3.FromHexString('#7db2bf');
+      glow.intensity = 0.45;
+      glow.range = 4.5;
+      this.tvStaticLights.push({ light: glow, phase: idx * 2.3 });
+    });
+
+    // 3. CLASSROOM BLACKBOARD (user asset image_1b6525f6.png) + MATCHING 3D STUDENT CHAIRS/DESKS
+    const boardTex = this.createCroppedTexture(
+      scene,
+      'asset_blackboard_tex',
+      '/assets/aistudio/image_1b6525f6.png',
+      { sx: 0.255, sy: 0.145, sw: 0.48, sh: 0.5 },
+      1024,
+      512,
+      '#26292c',
+    );
+    const blackboardMat = new PBRMaterial('asset_blackboard_mat', scene);
+    blackboardMat.albedoTexture = boardTex;
+    blackboardMat.roughness = 0.86;
+    blackboardMat.metallic = 0.04;
+    this.customAssets.push(blackboardMat);
+
+    const blackboards: Array<{ x: number; y: number; z: number; w: number; h: number; rot: number }> = [
+      { x: -24.0, y: 1.95, z: -1.24, w: 4.8, h: 2.15, rot: 0 }, // Engineering Classroom main wall
+      { x: -24.0, y: 1.95, z: -0.76, w: 4.4, h: 2.0, rot: Math.PI }, // EE Lab wall
+    ];
+    blackboards.forEach((bb, idx) => {
+      const backing = MeshBuilder.CreateBox(`blackboard_frame_${idx}`, { width: bb.w + 0.18, height: bb.h + 0.18, depth: 0.12 }, scene);
+      backing.position.set(bb.x, bb.y, bb.z);
+      backing.rotation.y = bb.rot;
+      backing.material = frameWoodMat;
+      backing.freezeWorldMatrix();
+      const face = MeshBuilder.CreatePlane(`blackboard_face_${idx}`, { width: bb.w, height: bb.h }, scene);
+      face.parent = backing;
+      face.position.z = -0.068;
+      face.material = blackboardMat;
+      // Chalk ledge tray
+      const tray = MeshBuilder.CreateBox(`blackboard_tray_${idx}`, { width: bb.w, height: 0.06, depth: 0.18 }, scene);
+      tray.parent = backing;
+      tray.position.set(0, -bb.h / 2 - 0.06, -0.08);
+      tray.material = frameWoodMat;
+    });
+
+    // Matching 3D pale-oak & black-steel classroom student desks + chairs (Engineering Classroom)
+    const addStudentChairSet = (name: string, x: number, z: number) => {
+      const setNode = new TransformNode(name, scene);
+      setNode.position.set(x, 0, z);
+      // Desk tabletop + slender steel legs
+      const top = MeshBuilder.CreateBox(`${name}_top`, { width: 0.96, height: 0.055, depth: 0.56 }, scene);
+      top.parent = setNode;
+      top.position.set(0, 0.74, 0);
+      top.material = lightOakMat;
+      for (const lx of [-0.42, 0.42]) {
+        for (const lz of [-0.22, 0.22]) {
+          const leg = MeshBuilder.CreateCylinder(`${name}_l_${lx}_${lz}`, { diameter: 0.036, height: 0.74 }, scene);
+          leg.parent = setNode;
+          leg.position.set(lx, 0.37, lz);
+          leg.material = darkSteelMat;
+        }
+      }
+      // Matching student chair behind desk
+      const seat = MeshBuilder.CreateBox(`${name}_seat`, { width: 0.44, height: 0.045, depth: 0.42 }, scene);
+      seat.parent = setNode;
+      seat.position.set(0, 0.45, -0.48);
+      seat.material = lightOakMat;
+      const backrest = MeshBuilder.CreateBox(`${name}_back`, { width: 0.44, height: 0.34, depth: 0.04 }, scene);
+      backrest.parent = setNode;
+      backrest.position.set(0, 0.68, -0.68);
+      backrest.material = lightOakMat;
+      for (const cx of [-0.18, 0.18]) {
+        const cLeg = MeshBuilder.CreateCylinder(`${name}_cl_${cx}`, { diameter: 0.03, height: 0.45 }, scene);
+        cLeg.parent = setNode;
+        cLeg.position.set(cx, 0.225, -0.34);
+        cLeg.material = darkSteelMat;
+        const cBackLeg = MeshBuilder.CreateCylinder(`${name}_cbl_${cx}`, { diameter: 0.03, height: 0.82 }, scene);
+        cBackLeg.parent = setNode;
+        cBackLeg.position.set(cx, 0.41, -0.68);
+        cBackLeg.material = darkSteelMat;
+      }
+    };
+    const chairSpots = [
+      { x: -27.2, z: -4.2 },
+      { x: -27.2, z: -7.4 },
+      { x: -24.4, z: -4.2 },
+      { x: -24.4, z: -7.4 },
+      { x: -21.6, z: -4.2 },
+      { x: -21.6, z: -7.4 },
+    ];
+    chairSpots.forEach((p, idx) => addStudentChairSet(`eng_chair_${idx}`, p.x, p.z));
+
+    // 4. WALL PICTURE FRAMES WITH 2 FACES (user assets image_951413bf.png & image_69c01924.png)
+    const face1Tex = this.createCroppedTexture(
+      scene,
+      'asset_portrait_face_1',
+      '/assets/aistudio/image_951413bf.png',
+      { sx: 0.0, sy: 0.0, sw: 1.0, sh: 1.0 },
+      512,
+      384,
+      '#2c2724',
+    );
+    const face2Tex = this.createCroppedTexture(
+      scene,
+      'asset_portrait_face_2',
+      '/assets/aistudio/image_69c01924.png',
+      { sx: 0.0, sy: 0.0, sw: 1.0, sh: 1.0 },
+      512,
+      512,
+      '#2c2724',
+    );
+    const face1Mat = new PBRMaterial('asset_portrait_face_1_mat', scene);
+    face1Mat.albedoTexture = face1Tex;
+    face1Mat.roughness = 0.25;
+    face1Mat.emissiveTexture = face1Tex;
+    face1Mat.emissiveColor = Color3.FromHexString('#fff4e0').scale(0.14);
+    const face2Mat = new PBRMaterial('asset_portrait_face_2_mat', scene);
+    face2Mat.albedoTexture = face2Tex;
+    face2Mat.roughness = 0.25;
+    face2Mat.emissiveTexture = face2Tex;
+    face2Mat.emissiveColor = Color3.FromHexString('#fff4e0').scale(0.14);
+    this.customAssets.push(face1Mat, face2Mat);
+
+    const mountPictureFrame = (
+      id: string,
+      x: number,
+      y: number,
+      z: number,
+      rotY: number,
+      w: number,
+      h: number,
+      frontMat: PBRMaterial,
+      backMat?: PBRMaterial,
+    ) => {
+      const frame = MeshBuilder.CreateBox(`${id}_outer`, { width: w + 0.18, height: h + 0.18, depth: 0.09 }, scene);
+      frame.position.set(x, y, z);
+      frame.rotation.y = rotY;
+      frame.material = frameWoodMat;
+      frame.freezeWorldMatrix();
+
+      const trim = MeshBuilder.CreateBox(`${id}_trim`, { width: w + 0.07, height: h + 0.07, depth: 0.1 }, scene);
+      trim.parent = frame;
+      trim.material = frameTrimMat;
+
+      const front = MeshBuilder.CreatePlane(`${id}_front`, { width: w, height: h }, scene);
+      front.parent = frame;
+      front.position.z = -0.056;
+      front.material = frontMat;
+
+      if (backMat) {
+        const back = MeshBuilder.CreatePlane(`${id}_back`, { width: w, height: h }, scene);
+        back.parent = frame;
+        back.position.z = 0.056;
+        back.rotation.y = Math.PI;
+        back.material = backMat;
+      }
+    };
+
+    // Mount BOTH faces side-by-side right on the Main University Entrance wall facing player spawn
+    // AND double-sided on the Administration/Entrance divider so you see both faces from both rooms
+    mountPictureFrame('frame_lobby_face1', -3.0, 2.05, -11.24, 0, 1.38, 0.96, face1Mat);
+    mountPictureFrame('frame_lobby_face2', 3.0, 2.05, -11.24, 0, 1.05, 1.05, face2Mat);
+    // Warm gallery picture lights illuminating both faces cleanly in the lobby
+    for (const gx of [-3.0, 3.0]) {
+      const picLt = new PointLight(`pic_lt_${gx}`, new Vector3(gx, 2.75, -11.75), scene);
+      picLt.diffuse = Color3.FromHexString('#ffe0ad');
+      picLt.intensity = 0.72;
+      picLt.range = 4.5;
+    }
+
+    // Double-sided hallway portrait pair inside West Corridor & Canteen
+    mountPictureFrame('frame_west_pair', -16.78, 2.0, -2.5, Math.PI / 2, 1.25, 0.92, face1Mat, face2Mat);
+    mountPictureFrame('frame_admin_f1', -12.6, 2.0, -20.92, Math.PI, 1.32, 0.94, face1Mat);
+    mountPictureFrame('frame_admin_f2', -10.8, 2.0, -20.92, Math.PI, 1.02, 1.02, face2Mat);
+
+    // Subtle desk wood material polish for existing campus furniture
+    void mats;
+  }
+
+  private buildParticles(scene: Scene): void {
+    const tex = createSoftParticleTexture(scene, 'soft_particle');
+
+    // Courtyard rain
+    const rain = new ParticleSystem('rain_particles', 900, scene);
+    rain.particleTexture = tex;
+    rain.emitter = new Vector3(0, 11.5, 0);
+    rain.minEmitBox = new Vector3(-11, 0, -11);
+    rain.maxEmitBox = new Vector3(11, 0, 11);
+    rain.color1 = new Color4(0.68, 0.78, 0.92, 0.35);
+    rain.color2 = new Color4(0.55, 0.65, 0.82, 0.22);
+    rain.minSize = 0.04;
+    rain.maxSize = 0.11;
+    rain.minLifeTime = 0.7;
+    rain.maxLifeTime = 1.2;
+    rain.emitRate = 450;
+    rain.direction1 = new Vector3(-0.6, -14, -0.4);
+    rain.direction2 = new Vector3(0.4, -18, 0.4);
+    rain.start();
+    this.rainSystem = rain;
+
+    // Indoor dust motes
+    const dust = new ParticleSystem('dust_particles', 220, scene);
+    dust.particleTexture = tex;
+    dust.emitter = new Vector3(0, 2.2, 0);
+    dust.minEmitBox = new Vector3(-24, -1.2, -18);
+    dust.maxEmitBox = new Vector3(24, 1.8, 20);
+    dust.color1 = new Color4(0.85, 0.84, 0.76, 0.18);
+    dust.color2 = new Color4(0.6, 0.62, 0.65, 0.08);
+    dust.minSize = 0.03;
+    dust.maxSize = 0.07;
+    dust.minLifeTime = 3.5;
+    dust.maxLifeTime = 6.5;
+    dust.emitRate = 28;
+    dust.direction1 = new Vector3(-0.2, 0.08, -0.2);
+    dust.direction2 = new Vector3(0.2, 0.22, 0.2);
+    dust.start();
+    this.dustSystem = dust;
+  }
+
+  public applyGraphicsSettings(next: GameSettings): void {
+    this.settings = { ...next };
+    if (this.engine) {
+      const scale =
+        next.graphics === 'low'
+          ? 1.75
+          : next.graphics === 'medium'
+            ? 1.25
+            : next.graphics === 'high'
+              ? 1.0
+              : 0.85;
+      this.engine.setHardwareScalingLevel(scale);
+    }
+    if (this.camera) {
+      this.camera.fov = (next.fov * Math.PI) / 180;
+    }
+    if (this.rainSystem) {
+      this.rainSystem.emitRate =
+        next.graphics === 'low' ? 120 : next.graphics === 'medium' ? 280 : next.graphics === 'high' ? 450 : 720;
+    }
+    if (this.dustSystem) {
+      this.dustSystem.emitRate = next.graphics === 'low' ? 0 : next.graphics === 'medium' ? 14 : 30;
+    }
+    this.audio.setVolumes(next.masterVolume, next.ambientVolume);
+  }
+
+  public updateAppearance(appearance: CharacterAppearance, faceDataUrl: string | null): void {
+    this.appearance = { ...appearance };
+    this.faceDataUrl = faceDataUrl;
+    this.selfRig?.updateAppearance(appearance, faceDataUrl);
+  }
+
+  public setMobileInput(partial: Partial<MobileInputState>): void {
+    Object.assign(this.mobileInput, partial);
+  }
+
+  public togglePerspective(): CameraPerspective {
+    this.perspective = this.perspective === 'first' ? 'third' : 'first';
+    if (this.selfRig) this.selfRig.root.setEnabled(this.perspective === 'third' && !this.hidingSpotId);
+    return this.perspective;
+  }
+
+  public toggleFlashlight(): void {
+    if (this.battery <= 0 && !this.flashlightOn) return;
+    this.flashlightOn = !this.flashlightOn;
+    this.audio.playClick();
+  }
+
+  public toggleCrouch(): void {
+    this.crouching = !this.crouching;
+  }
+
+  public setCircuitSolved(): void {
+    this.circuitPuzzleOpen = false;
+    if (this.circuitSolved) return;
+    this.circuitSolved = true;
+    this.audio.playPickup();
+    if (this.isMultiplayer && this.multiplayer) {
+      this.multiplayer.sendAction('solve_circuit');
+    } else {
+      this.callbacks.onEventToast('Electrical Lab circuit balanced! Restore the backup generator next.');
+    }
+  }
+
+  public closeOverlays(): void {
+    this.activeNote = null;
+    this.circuitPuzzleOpen = false;
+  }
+
+  public unlockAudio(): void {
+    this.audio.unlock();
+    this.syncAudioState();
+  }
+
+  private syncAudioState(): void {
+    const mode = this.isMenuOrbit ? 'menu' : !this.active || this.paused ? 'paused' : 'playing';
+    const zone = resolveZoneName(this.pos.x, this.pos.y, this.pos.z);
+    const outdoor =
+      mode === 'menu' || zone === 'Outdoor Courtyard' || zone === '2nd Floor Courtyard Terrace';
+    const monsterDistance = Math.hypot(this.monsterPos.x - this.pos.x, this.monsterPos.z - this.pos.z);
+    this.audio.setSceneState({
+      mode,
+      outdoor,
+      chasing: mode === 'playing' && this.monsterState === 'chase',
+      inSight: mode === 'playing' && this.wardenInSight,
+      sightIntensity: mode === 'playing' ? this.sightIntensity : 0,
+      monsterDistance,
+      sanity: this.sanity,
+      hiding: Boolean(this.hidingSpotId),
+      zone,
+    });
+  }
+
+  public startSolo(difficulty: DifficultyLevel = 'normal'): void {
+    this.isMenuOrbit = false;
+    this.isMultiplayer = false;
+    this.difficulty = difficulty;
+    this.active = true;
+    this.paused = false;
+    this.resetMatchState();
+    this.audio.unlock();
+    this.syncAudioState();
+    this.audio.playSchoolBell(0.7);
+    this.callbacks.onEventToast('Midnight bell rings. Find 3 access cards, 2 fuses, and restore power.');
+  }
+
+  public startMultiplayer(
+    client: MultiplayerClient,
+    voice: ProximityVoiceManager,
+    initialRoom: RoomSnapshot,
+  ): void {
+    this.isMenuOrbit = false;
+    this.isMultiplayer = true;
+    this.multiplayer = client;
+    this.voice = voice;
+    this.difficulty = initialRoom.difficulty;
+    this.active = true;
+    this.paused = false;
+    this.resetMatchState();
+    this.applyRoomSnapshot(initialRoom);
+    this.audio.unlock();
+    this.syncAudioState();
+    this.audio.playSchoolBell(0.7);
+
+    this.unsubMp?.();
+    this.unsubMp = client.onMessage((msg) => {
+      if (msg.type === 'room:state' || msg.type === 'room:joined') {
+        this.applyRoomSnapshot(msg.state as RoomSnapshot);
+      } else if (msg.type === 'room:tick') {
+        this.applyTickSnapshot(msg);
+      } else if (msg.type === 'player:damaged') {
+        this.health = Number(msg.health ?? this.health);
+        this.incapacitated = Boolean(msg.incapacitated);
+        this.audio.playScareSting(this.settings.reducedJumpscare);
+      } else if (msg.type === 'event' && typeof msg.message === 'string') {
+        this.callbacks.onEventToast(msg.message);
+      }
+    });
+  }
+
+  public returnToMenu(): void {
+    this.active = false;
+    this.paused = false;
+    this.isMenuOrbit = true;
+    this.activeNote = null;
+    this.circuitPuzzleOpen = false;
+    this.unsubMp?.();
+    this.unsubMp = null;
+    for (const peer of this.remotePeers.values()) {
+      peer.rig.dispose();
+      peer.spot.dispose();
+    }
+    this.remotePeers.clear();
+    if (document.pointerLockElement === this.canvas) {
+      document.exitPointerLock?.();
+    }
+    this.syncAudioState();
+  }
+
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused && document.pointerLockElement === this.canvas) {
+      document.exitPointerLock?.();
+    }
+    this.syncAudioState();
+  }
+
+  private resetMatchState(): void {
+    this.pos.set(STATION_POSITIONS.playerSpawn.x, 0, STATION_POSITIONS.playerSpawn.z);
+    this.velY = 0;
+    this.yaw = 0;
+    this.pitch = 0;
+    this.health = 100;
+    this.stamina = 100;
+    this.sanity = 100;
+    this.battery = 100;
+    this.flashlightOn = true;
+    this.crouching = false;
+    this.sprinting = false;
+    this.hidingSpotId = null;
+    this.preHidePos = null;
+    this.incapacitated = false;
+    this.inventory = [];
+    this.collectedItemIds.clear();
+    this.switchesOn.clear();
+    this.circuitSolved = false;
+    this.powerRestored = false;
+    this.securityUnlocked = false;
+    this.exitUnlocked = false;
+    this.activeNote = null;
+    this.circuitPuzzleOpen = false;
+    this.elapsedSec = 0;
+    this.monsterPos.set(STATION_POSITIONS.wardenSpawn.x, 0, STATION_POSITIONS.wardenSpawn.z);
+    this.monsterState = 'patrol';
+    this.monsterWpIdx = 6;
+    this.lastInvestigate = null;
+    this.jumpscareCooldown = 0;
+    this.jumpscareArmed = true;
+    this.jumpscareShakeTimer = 0;
+    this.wardenInSight = false;
+    this.sightIntensity = 0;
+    this.elevatorY = ELEVATOR_CONFIG.groundY;
+    this.elevatorFloor = 0;
+    this.elevatorTargetFloor = 0;
+    this.elevatorState = 'idle';
+    this.elevatorDoorOpen = 1;
+    this.audio.setElevatorHum(false, true);
+    if (this.elevatorCab) this.elevatorCab.position.y = ELEVATOR_CONFIG.groundY;
+    this.updateElevatorDoorsVisual();
+
+    for (const d of this.doors.values()) {
+      const def = CAMPUS_DOORS.find((x) => x.id === d.id);
+      d.open = false;
+      d.locked = Boolean(def?.locked);
+      d.targetAngle = def?.rotationY ?? 0;
+    }
+    for (const item of this.items.values()) {
+      item.collected = false;
+      item.mesh.setEnabled(true);
+      if (item.light) item.light.intensity = 0.45;
+    }
+  }
+
+  private applyRoomSnapshot(state: RoomSnapshot): void {
+    this.circuitSolved = state.circuitSolved;
+    this.powerRestored = state.powerRestored;
+    this.securityUnlocked = state.securityUnlocked;
+    this.exitUnlocked = state.exitUnlocked;
+    this.elapsedSec = state.elapsedSec;
+    this.switchesOn = new Set(state.switchesOn);
+    this.collectedItemIds = new Set(state.collectedItemIds);
+    this.audio.setPowerHum(state.powerRestored);
+
+    for (const iv of this.items.values()) {
+      const taken = this.collectedItemIds.has(iv.id);
+      iv.collected = taken;
+      iv.mesh.setEnabled(!taken);
+      if (iv.light) iv.light.intensity = taken ? 0 : 0.45;
+    }
+
+    for (const ds of state.doors) {
+      const dv = this.doors.get(ds.id);
+      const def = CAMPUS_DOORS.find((x) => x.id === ds.id);
+      if (dv && def) {
+        dv.open = ds.open;
+        dv.locked = ds.locked;
+        dv.targetAngle = def.rotationY + (ds.open ? Math.PI * 0.48 : 0);
+      }
+    }
+
+    if (this.exitBeaconLight) {
+      this.exitBeaconLight.diffuse = Color3.FromHexString(state.exitUnlocked ? '#22c55e' : '#dc2626');
+    }
+
+    // Sync real connected remote players only
+    const myId = this.multiplayer?.playerId;
+    const seen = new Set<string>();
+    for (const p of state.players) {
+      if (p.id === myId || !p.connected) continue;
+      seen.add(p.id);
+      this.ensureRemotePeer(p);
+      void this.voice?.connectToPeer(p.id);
+    }
+    for (const [id, peer] of this.remotePeers.entries()) {
+      if (!seen.has(id)) {
+        peer.rig.dispose();
+        peer.spot.dispose();
+        this.remotePeers.delete(id);
+      }
+    }
+
+    if (state.status === 'victory' || state.status === 'defeat') {
+      this.active = false;
+      this.callbacks.onGameEnd(state.status, {
+        durationSec: state.elapsedSec,
+        objectivesCompleted: state.objectives.filter((o) => o.completed).length,
+        totalObjectives: state.objectives.length,
+        playersCount: state.players.length,
+      });
+    }
+  }
+
+  private applyTickSnapshot(msg: Record<string, unknown>): void {
+    const monster = msg.monster as { x: number; y: number; z: number; yaw: number; state: MonsterAIState } | undefined;
+    if (monster) {
+      this.monsterPos.set(monster.x, monster.y, monster.z);
+      this.monsterYaw = monster.yaw;
+      this.monsterState = monster.state;
+    }
+    const players = msg.players as NetPlayerState[] | undefined;
+    const myId = this.multiplayer?.playerId;
+    if (Array.isArray(players)) {
+      for (const p of players) {
+        if (p.id === myId) continue;
+        const peer = this.remotePeers.get(p.id);
+        if (peer) {
+          peer.targetPos.set(p.x, p.y, p.z);
+          peer.targetYaw = p.yaw;
+          peer.state = { ...peer.state, ...p };
+        }
+      }
+    }
+  }
+
+  private ensureRemotePeer(player: NetPlayerState): void {
+    if (!this.scene) return;
+    let peer = this.remotePeers.get(player.id);
+    if (!peer) {
+      const rig = buildSurvivorRig(this.scene, `peer_${player.id}`, player.appearance);
+      const spot = new SpotLight(
+        `peer_fl_${player.id}`,
+        new Vector3(player.x, player.y + 1.35, player.z),
+        new Vector3(0, 0, 1),
+        Math.PI / 3.8,
+        10,
+        this.scene,
+      );
+      spot.intensity = 2.0;
+      spot.range = 20;
+      peer = {
+        id: player.id,
+        rig,
+        targetPos: new Vector3(player.x, player.y, player.z),
+        targetYaw: player.yaw,
+        spot,
+        state: player,
+      };
+      this.remotePeers.set(player.id, peer);
+    } else {
+      peer.rig.updateAppearance(player.appearance);
+      peer.state = player;
+    }
+  }
+
+  private bindInputEvents(): void {
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('mousemove', this.handleMouseMove);
+    this.canvas.addEventListener('click', this.handleCanvasClick);
+  }
+
+  private handleCanvasClick = (): void => {
+    this.audio.unlock();
+    if (this.active && !this.paused && !this.circuitPuzzleOpen && !this.activeNote) {
+      if (document.pointerLockElement !== this.canvas && !('ontouchstart' in window)) {
+        this.canvas.requestPointerLock?.();
+      }
+    }
+  };
+
+  private handleMouseMove = (e: MouseEvent): void => {
+    if (!this.active || this.paused || this.circuitPuzzleOpen || this.activeNote) return;
+    if (document.pointerLockElement !== this.canvas) return;
+    const sens = 0.0022 * this.settings.mouseSensitivity;
+    this.yaw += e.movementX * sens;
+    this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch + e.movementY * sens));
+  };
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    const code = e.code;
+    this.keys.add(code);
+    if (!this.active || this.paused) return;
+
+    if (code === 'KeyF') {
+      this.toggleFlashlight();
+    } else if (code === 'KeyV') {
+      this.togglePerspective();
+    } else if (code === 'KeyE') {
+      this.triggerInteract();
+    } else if (code === 'KeyC' || code === 'ControlLeft') {
+      this.toggleCrouch();
+    } else if (code === 'Space' && this.grounded && !this.hidingSpotId) {
+      this.velY = 5.2;
+      this.grounded = false;
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    this.keys.delete(e.code);
+  };
+
+  private findNearestInteractable(): { prompt: string; action: () => void } | null {
+    if (this.hidingSpotId) {
+      return {
+        prompt: '[E] Leave hiding spot',
+        action: () => {
+          if (this.preHidePos) this.pos.copyFrom(this.preHidePos);
+          this.hidingSpotId = null;
+          this.preHidePos = null;
+          this.audio.playDoorCreak();
+        },
+      };
+    }
+
+    // 1. Collect items
+    for (const item of WORLD_ITEMS) {
+      const iv = this.items.get(item.id);
+      if (!iv || iv.collected) continue;
+      if (Math.hypot(this.pos.x - item.x, this.pos.z - item.z) < 2.2) {
+        return {
+          prompt: `[E] Pick up ${item.name}`,
+          action: () => this.collectItem(item),
+        };
+      }
+    }
+
+    // 2. Doors
+    for (const d of CAMPUS_DOORS) {
+      const dv = this.doors.get(d.id);
+      if (!dv) continue;
+      if (Math.hypot(this.pos.x - d.x, this.pos.z - d.z) < 2.6) {
+        if (dv.locked) {
+          if (d.isExit) {
+            const hasKey = this.collectedItemIds.has('item_exit_key');
+            if (this.powerRestored && hasKey) {
+              return {
+                prompt: `[E] Unlock ${d.label}`,
+                action: () => this.toggleDoor(d.id),
+              };
+            }
+            return {
+              prompt: !this.powerRestored
+                ? `${d.label} (Requires Backup Power)`
+                : `${d.label} (Requires Emergency Exit Key)`,
+              action: () => this.callbacks.onEventToast('Restore campus power and retrieve the Exit Key from Security.'),
+            };
+          }
+          if (d.requiresPower && !this.powerRestored) {
+            return {
+              prompt: `${d.label} (Locked — Restore Generator)`,
+              action: () => this.callbacks.onEventToast('Security door is magnetically locked until power returns.'),
+            };
+          }
+        }
+        return {
+          prompt: `[E] ${dv.open ? 'Close' : 'Open'} ${d.label}`,
+          action: () => this.toggleDoor(d.id),
+        };
+      }
+    }
+
+    // 3. Electrical Circuit Panel
+    const cp = STATION_POSITIONS.circuitPanel;
+    if (Math.hypot(this.pos.x - cp.x, this.pos.z - cp.z) < 2.4 && !this.circuitSolved) {
+      return {
+        prompt: '[E] Calibrate Electrical Circuit Panel',
+        action: () => {
+          this.circuitPuzzleOpen = true;
+          if (document.pointerLockElement === this.canvas) document.exitPointerLock?.();
+        },
+      };
+    }
+
+    // 4. Backup Generator
+    const gen = STATION_POSITIONS.generator;
+    if (Math.hypot(this.pos.x - gen.x, this.pos.z - gen.z) < 2.8 && !this.powerRestored) {
+      const hasFuses =
+        this.collectedItemIds.has('item_fuse_1') && this.collectedItemIds.has('item_fuse_2');
+      return {
+        prompt:
+          hasFuses && this.circuitSolved
+            ? '[E] Restart Backup Generator'
+            : 'Generator (Needs 2 Fuses + Balanced Circuit)',
+        action: () => {
+          if (!hasFuses || !this.circuitSolved) {
+            this.callbacks.onEventToast('Collect both High-Voltage Fuses and balance the EE Lab circuit first.');
+            return;
+          }
+          this.powerRestored = true;
+          this.securityUnlocked = true;
+          const secDoor = this.doors.get('door_security');
+          if (secDoor) secDoor.locked = false;
+          this.audio.setPowerHum(true);
+          this.audio.playSchoolBell(0.8);
+          this.callbacks.onEventToast('Backup power restored! Security Office door unlocked.');
+          this.multiplayer?.sendAction('restore_generator');
+        },
+      };
+    }
+
+    // 5. Wing breaker switches
+    for (const [id, st] of [
+      ['breakerNorth', STATION_POSITIONS.breakerNorth],
+      ['breakerEast', STATION_POSITIONS.breakerEast],
+    ] as const) {
+      if (!this.switchesOn.has(id) && Math.hypot(this.pos.x - st.x, this.pos.z - st.z) < 2.2) {
+        return {
+          prompt: `[E] Engage ${st.label}`,
+          action: () => {
+            this.switchesOn.add(id);
+            this.audio.playClick();
+            this.callbacks.onEventToast(`${st.label} engaged.`);
+            this.multiplayer?.sendAction('toggle_switch', { switchId: id });
+          },
+        };
+      }
+    }
+
+    // 6. Hiding spots
+    for (const h of HIDING_SPOTS) {
+      if (Math.hypot(this.pos.x - h.x, this.pos.z - h.z) < 2.1) {
+        return {
+          prompt: `[E] Hide inside ${h.label}`,
+          action: () => {
+            this.preHidePos = this.pos.clone();
+            this.hidingSpotId = h.id;
+            this.flashlightOn = false;
+            this.pos.set(h.x, h.kind === 'desk' ? -0.45 : 0, h.z);
+            this.audio.playDoorCreak();
+          },
+        };
+      }
+    }
+
+    // 7. Service Elevator Call Buttons & Interior Cab Controls (G <-> 2F)
+    const ec = ELEVATOR_CONFIG;
+    const inCab = this.isPlayerInElevatorCab();
+    if (inCab) {
+      if (this.elevatorState === 'idle') {
+        const destLabel = this.elevatorFloor === 0 ? '2F Courtyard Terrace' : 'Ground Floor Lobby';
+        return {
+          prompt: `[E] Ride Elevator to ${destLabel}`,
+          action: () => this.requestElevatorMove(this.elevatorFloor === 0 ? 1 : 0),
+        };
+      }
+      return {
+        prompt: this.elevatorState === 'moving' ? 'Elevator in motion…' : 'Elevator doors cycling…',
+        action: () => {},
+      };
+    }
+    const callFloors: Array<{ fl: 0 | 1; pos: { x: number; y: number; z: number } }> = [
+      { fl: 0, pos: ec.groundCallPos },
+      { fl: 1, pos: ec.upperCallPos },
+    ];
+    for (const cf of callFloors) {
+      if (Math.abs(this.pos.y - (cf.fl === 0 ? ec.groundY : ec.upperY)) < 1.3) {
+        if (Math.hypot(this.pos.x - cf.pos.x, this.pos.z - cf.pos.z) < 2.2) {
+          if (this.elevatorState === 'moving') {
+            return { prompt: 'Elevator moving… please wait', action: () => {} };
+          }
+          if (this.elevatorFloor === cf.fl) {
+            return {
+              prompt: '[E] Open Elevator Doors',
+              action: () => {
+                if (this.elevatorState === 'idle') {
+                  this.elevatorState = 'opening';
+                  this.audio.playElevatorDoor();
+                }
+              },
+            };
+          }
+          return {
+            prompt: `[E] Call Elevator to ${cf.fl === 0 ? 'Ground Floor (G)' : '2nd Floor (2F)'}`,
+            action: () => this.requestElevatorMove(cf.fl),
+          };
+        }
+      }
+    }
+
+    // 8. Revive downed teammate in MP
+    for (const peer of this.remotePeers.values()) {
+      if (peer.state.incapacitated && Math.hypot(this.pos.x - peer.state.x, this.pos.z - peer.state.z) < 2.4) {
+        return {
+          prompt: `[E] Revive ${peer.state.name}`,
+          action: () => this.multiplayer?.sendAction('revive', { targetId: peer.id }),
+        };
+      }
+    }
+
+    return null;
+  }
+
+  public triggerInteract(): void {
+    if (this.activeNote) {
+      this.activeNote = null;
+      return;
+    }
+    const target = this.findNearestInteractable();
+    target?.action();
+  }
+
+  private collectItem(def: (typeof WORLD_ITEMS)[number]): void {
+    const iv = this.items.get(def.id);
+    if (!iv || iv.collected) return;
+    iv.collected = true;
+    iv.mesh.setEnabled(false);
+    if (iv.light) iv.light.intensity = 0;
+    this.collectedItemIds.add(def.id);
+    this.audio.playPickup();
+
+    if (def.type === 'battery') {
+      this.battery = Math.min(100, this.battery + 55);
+      this.callbacks.onEventToast('Battery recharged +55%.');
+    } else if (def.type === 'medkit') {
+      this.health = Math.min(100, this.health + 50);
+      this.sanity = Math.min(100, this.sanity + 25);
+      this.callbacks.onEventToast('Health restored +50.');
+    } else if (def.type === 'note' && def.noteText) {
+      this.activeNote = { title: def.name, body: def.noteText };
+      if (document.pointerLockElement === this.canvas) document.exitPointerLock?.();
+    } else {
+      const existing = this.inventory.find((i) => i.type === def.type);
+      if (existing) existing.count += 1;
+      else {
+        this.inventory.push({
+          id: def.id,
+          type: def.type,
+          name: def.name,
+          description: def.description,
+          count: 1,
+        });
+      }
+      this.callbacks.onEventToast(`Collected ${def.name}.`);
+    }
+
+    this.multiplayer?.sendAction('collect_item', { itemId: def.id });
+  }
+
+  private toggleDoor(doorId: string): void {
+    const dv = this.doors.get(doorId);
+    const def = CAMPUS_DOORS.find((d) => d.id === doorId);
+    if (!dv || !def) return;
+    if (dv.locked) {
+      if (def.isExit && this.powerRestored && this.collectedItemIds.has('item_exit_key')) {
+        dv.locked = false;
+        dv.open = true;
+        this.exitUnlocked = true;
+        this.exitBeaconLight && (this.exitBeaconLight.diffuse = Color3.FromHexString('#22c55e'));
+        this.callbacks.onEventToast('Emergency Exit Gate unlocked! Run north to escape!');
+      } else if (def.requiresPower && this.powerRestored) {
+        dv.locked = false;
+        dv.open = true;
+        this.securityUnlocked = true;
+      } else {
+        return;
+      }
+    } else {
+      dv.open = !dv.open;
+    }
+    dv.targetAngle = def.rotationY + (dv.open ? Math.PI * 0.48 : 0);
+    this.audio.playDoorCreak();
+    this.multiplayer?.sendAction('toggle_door', { doorId });
+  }
+
+  private computeObjectives(): ObjectiveState[] {
+    const cards = ['item_card_eng', 'item_card_lab', 'item_card_admin'].filter((id) =>
+      this.collectedItemIds.has(id),
+    ).length;
+    const fuses = ['item_fuse_1', 'item_fuse_2'].filter((id) =>
+      this.collectedItemIds.has(id),
+    ).length;
+    const hasExitKey = this.collectedItemIds.has('item_exit_key');
+    return [
+      { id: 'obj_cards', label: 'Find 3 access cards', completed: cards >= 3, progress: cards, target: 3 },
+      { id: 'obj_fuses', label: 'Collect 2 generator fuses', completed: fuses >= 2, progress: fuses, target: 2 },
+      { id: 'obj_circuit', label: 'Balance EE Lab circuit panel', completed: this.circuitSolved },
+      {
+        id: 'obj_power',
+        label: 'Restore generator & wing breakers',
+        completed: this.powerRestored && this.switchesOn.size >= 2,
+        progress: (this.powerRestored ? 1 : 0) + this.switchesOn.size,
+        target: 3,
+      },
+      { id: 'obj_key', label: 'Get Exit Key in Security Office', completed: hasExitKey },
+      { id: 'obj_exit', label: 'Escape through North Emergency Exit', completed: false },
+    ];
+  }
+
+  private isPlayerInElevatorCab(): boolean {
+    const ec = ELEVATOR_CONFIG;
+    return (
+      Math.abs(this.pos.x - ec.centerX) <= ec.width / 2 - 0.12 &&
+      Math.abs(this.pos.z - ec.centerZ) <= ec.depth / 2 - 0.12 &&
+      Math.abs(this.pos.y - this.elevatorY) < 1.35
+    );
+  }
+
+  private requestElevatorMove(targetFloor: 0 | 1): void {
+    if (this.elevatorState !== 'idle' && this.elevatorState !== 'opening') return;
+    if (this.elevatorFloor === targetFloor) {
+      this.elevatorState = 'opening';
+      this.audio.playElevatorDoor();
+      return;
+    }
+    this.elevatorTargetFloor = targetFloor;
+    this.elevatorState = 'closing';
+    this.audio.playClick();
+    this.audio.playElevatorDoor();
+    this.callbacks.onEventToast(
+      targetFloor === 1 ? 'Service lift ascending to 2nd Floor Terrace…' : 'Service lift descending to Ground Lobby…',
+    );
+  }
+
+  private updateElevatorDoorsVisual(): void {
+    const ec = ELEVATOR_CONFIG;
+    const halfDW = ec.doorWidth / 2;
+    const slideOffset = this.elevatorDoorOpen * (halfDW * 0.9);
+    if (this.elevatorCabDoors) {
+      this.elevatorCabDoors.left.position.x = -halfDW / 2 - slideOffset;
+      this.elevatorCabDoors.right.position.x = halfDW / 2 + slideOffset;
+    }
+    for (const fl of [0, 1] as const) {
+      const ld = this.elevatorLandingDoors[fl];
+      if (!ld) continue;
+      const openAmt = this.elevatorFloor === fl && this.elevatorState !== 'moving' ? slideOffset : 0;
+      ld.left.position.x = ec.centerX - halfDW / 2 - openAmt;
+      ld.right.position.x = ec.centerX + halfDW / 2 + openAmt;
+    }
+    if (this.elevatorIndicatorMats.ground) {
+      this.elevatorIndicatorMats.ground.emissiveColor = Color3.FromHexString(
+        this.elevatorFloor === 0 ? '#22c55e' : '#f59e0b',
+      );
+    }
+    if (this.elevatorIndicatorMats.upper) {
+      this.elevatorIndicatorMats.upper.emissiveColor = Color3.FromHexString(
+        this.elevatorFloor === 1 ? '#22c55e' : '#f59e0b',
+      );
+    }
+  }
+
+  private updateElevator(dt: number): void {
+    const ec = ELEVATOR_CONFIG;
+    if (this.elevatorState === 'closing') {
+      this.elevatorDoorOpen = Math.max(0, this.elevatorDoorOpen - dt * 1.45);
+      if (this.elevatorDoorOpen <= 0.001) {
+        this.elevatorDoorOpen = 0;
+        this.elevatorState = 'moving';
+        this.elevatorMoveProgress = 0;
+        this.elevatorStartY = this.elevatorY;
+        this.audio.setElevatorHum(true, this.elevatorTargetFloor === 1);
+      }
+      this.updateElevatorDoorsVisual();
+    } else if (this.elevatorState === 'moving') {
+      const riding = this.isPlayerInElevatorCab();
+      const targetY = this.elevatorTargetFloor === 1 ? ec.upperY : ec.groundY;
+      this.elevatorMoveProgress = Math.min(1, this.elevatorMoveProgress + dt / 3.4);
+      const t = this.elevatorMoveProgress;
+      // Smooth ease-in-out curve
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      this.elevatorY = this.elevatorStartY + (targetY - this.elevatorStartY) * eased;
+      if (this.elevatorCab) {
+        this.elevatorCab.position.y = this.elevatorY;
+      }
+      if (riding) {
+        this.pos.y = this.elevatorY;
+        this.velY = 0;
+        this.grounded = true;
+      }
+      if (this.elevatorMoveProgress >= 1) {
+        this.elevatorY = targetY;
+        this.elevatorFloor = this.elevatorTargetFloor;
+        if (this.elevatorCab) this.elevatorCab.position.y = targetY;
+        if (riding) this.pos.y = targetY;
+        this.elevatorState = 'opening';
+        this.audio.setElevatorHum(false, true);
+        this.audio.playElevatorChime();
+        this.audio.playElevatorDoor();
+      }
+    } else if (this.elevatorState === 'opening') {
+      this.elevatorDoorOpen = Math.min(1, this.elevatorDoorOpen + dt * 1.35);
+      if (this.elevatorDoorOpen >= 0.999) {
+        this.elevatorDoorOpen = 1;
+        this.elevatorState = 'idle';
+      }
+      this.updateElevatorDoorsVisual();
+    }
+    if (this.elevatorCabLight && !this.settings.reducedFlashing) {
+      const flicker = this.elevatorState === 'moving' ? Math.sin(performance.now() * 0.03) > -0.75 : true;
+      this.elevatorCabLight.intensity = flicker ? 1.65 : 0.65;
+    }
+  }
+
+  private getFloorHeightAt(x: number, z: number, currentY: number): number {
+    const ec = ELEVATOR_CONFIG;
+    const sc = STAIRCASE_CONFIG;
+    const tb = UPPER_TERRACE_BOUNDS;
+
+    // 1. Inside moving or docked elevator cab
+    if (
+      Math.abs(x - ec.centerX) <= ec.width / 2 - 0.08 &&
+      Math.abs(z - ec.centerZ) <= ec.depth / 2 - 0.08 &&
+      Math.abs(currentY - this.elevatorY) < 1.35
+    ) {
+      return this.elevatorY;
+    }
+
+    // 2. Top landing of West Courtyard Staircase (only when elevated near it)
+    if (
+      x >= sc.landingMinX &&
+      x <= sc.landingMaxX &&
+      z >= sc.landingMinZ &&
+      z <= sc.landingMaxZ &&
+      currentY >= 3.2
+    ) {
+      return sc.upperY;
+    }
+
+    // 3. Walkable West Courtyard Staircase slope
+    if (
+      x >= sc.centerX - sc.width / 2 - 0.12 &&
+      x <= sc.centerX + sc.width / 2 + 0.12 &&
+      z >= sc.endZ - 0.25 &&
+      z <= sc.startZ + 0.25
+    ) {
+      const t = Math.max(0, Math.min(1, (sc.startZ - z) / (sc.startZ - sc.endZ)));
+      const stairY = sc.groundY + t * (sc.upperY - sc.groundY);
+      if (Math.abs(stairY - currentY) <= 1.25) {
+        return stairY;
+      }
+    }
+
+    // 4. 2nd Floor Courtyard Terrace (only when on upper floor)
+    if (x >= tb.minX && x <= tb.maxX && z >= tb.minZ && z <= tb.maxZ && currentY >= 3.2) {
+      return tb.floorY;
+    }
+
+    return 0;
+  }
+
+  private collidesAt(nx: number, nz: number, radius = 0.36, footY = this.pos.y): boolean {
+    for (const c of this.colliders) {
+      // Respect vertical elevation so ground walls don't block 2F terrace & upper railings don't block ground
+      if (footY + 1.65 < c.minY || footY + 0.18 > c.maxY) continue;
+      if (c.doorId) {
+        const dv = this.doors.get(c.doorId);
+        if (dv?.open) continue;
+      }
+      if (c.elevatorFloor !== undefined) {
+        const canPass =
+          this.elevatorFloor === c.elevatorFloor &&
+          this.elevatorState !== 'moving' &&
+          this.elevatorDoorOpen > 0.72;
+        if (canPass) continue;
+      }
+      if (
+        nx + radius > c.minX &&
+        nx - radius < c.maxX &&
+        nz + radius > c.minZ &&
+        nz - radius < c.maxZ
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private segmentIntersectsCollider(
+    ax: number,
+    az: number,
+    bx: number,
+    bz: number,
+    eyeY: number,
+  ): boolean {
+    const dx = bx - ax;
+    const dz = bz - az;
+    const steps = Math.max(4, Math.ceil(Math.hypot(dx, dz) / 0.65));
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const sx = ax + dx * t;
+      const sz = az + dz * t;
+      const sy = eyeY + (1.5 - eyeY) * t;
+      for (const c of this.colliders) {
+        if (sy < c.minY || sy > c.maxY) continue;
+        if (c.doorId) {
+          const dv = this.doors.get(c.doorId);
+          if (dv?.open) continue;
+        }
+        if (c.elevatorFloor !== undefined) {
+          const openHere = this.elevatorFloor === c.elevatorFloor && this.elevatorDoorOpen > 0.5;
+          if (openHere) continue;
+        }
+        if (sx >= c.minX && sx <= c.maxX && sz >= c.minZ && sz <= c.maxZ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private checkWardenLineOfSight(dist: number): boolean {
+    if (dist > 28 || this.hidingSpotId || this.incapacitated) return false;
+    const eyeY = this.pos.y + (this.crouching ? 1.05 : 1.62);
+    if (this.segmentIntersectsCollider(this.pos.x, this.pos.z, this.monsterPos.x, this.monsterPos.z, eyeY)) {
+      return false;
+    }
+    if (dist < 6.5) return true;
+    const toX = (this.monsterPos.x - this.pos.x) / dist;
+    const toZ = (this.monsterPos.z - this.pos.z) / dist;
+    const lookX = Math.sin(this.yaw);
+    const lookZ = Math.cos(this.yaw);
+    const dot = toX * lookX + toZ * lookZ;
+    // Generous forward LOS cone (~130 deg) so spotting The Warden triggers chase music immediately
+    return dot > 0.36;
+  }
+
+  private stepSoloMonster(dt: number): void {
+    const mul = this.difficulty === 'nightmare' ? 1.38 : this.difficulty === 'hard' ? 1.18 : 1.0;
+    const dx = this.pos.x - this.monsterPos.x;
+    const dz = this.pos.z - this.monsterPos.z;
+    const dist = Math.hypot(dx, dz);
+    const hiding = Boolean(this.hidingSpotId);
+    const sightRange = (this.flashlightOn ? 15.5 : 8.5) * mul;
+    const heardRange = this.sprinting ? 19 : !this.crouching ? 8.5 : 3;
+
+    let tx = this.monsterPos.x;
+    let tz = this.monsterPos.z;
+    let speed = 2.35 * mul;
+
+    if (!hiding && dist < sightRange) {
+      this.monsterState = 'chase';
+      this.lastInvestigate = { x: this.pos.x, z: this.pos.z };
+      this.monsterTimer = 4.2;
+      tx = this.pos.x;
+      tz = this.pos.z;
+      speed = 4.35 * mul;
+      if (dist < 1.3 && Math.abs(this.pos.y - this.monsterPos.y) < 2.2 && this.attackCooldown <= 0) {
+        this.attackCooldown = 2.6;
+        this.health = Math.max(0, this.health - 34);
+        this.sanity = Math.max(0, this.sanity - 18);
+        this.audio.playScareSting(this.settings.reducedJumpscare);
+        if (this.settings.vibration && navigator.vibrate) navigator.vibrate([120, 40, 120]);
+        if (this.health <= 0) {
+          this.incapacitated = true;
+          this.active = false;
+          const objs = this.computeObjectives();
+          this.callbacks.onGameEnd('defeat', {
+            durationSec: Math.round(this.elapsedSec),
+            objectivesCompleted: objs.filter((o) => o.completed).length,
+            totalObjectives: objs.length,
+            playersCount: 1,
+          });
+          return;
+        }
+        this.callbacks.onEventToast('The Warden struck you! Break line of sight and hide.');
+      }
+    } else if (!hiding && dist < heardRange) {
+      this.monsterState = 'investigate';
+      this.lastInvestigate = { x: this.pos.x, z: this.pos.z };
+      this.monsterTimer = 4.6;
+      tx = this.pos.x;
+      tz = this.pos.z;
+      speed = 3.1 * mul;
+    } else if (this.lastInvestigate && this.monsterTimer > 0) {
+      this.monsterTimer -= dt;
+      this.monsterState = this.monsterTimer < 2 ? 'search' : 'investigate';
+      tx = this.lastInvestigate.x;
+      tz = this.lastInvestigate.z;
+      speed = 2.65 * mul;
+      if (this.monsterTimer <= 0) {
+        this.lastInvestigate = null;
+        this.monsterState = 'patrol';
+      }
+    } else {
+      this.monsterState = 'patrol';
+      const wp = PATROL_WAYPOINTS[this.monsterWpIdx % PATROL_WAYPOINTS.length];
+      tx = wp.x;
+      tz = wp.z;
+      if (Math.hypot(tx - this.monsterPos.x, tz - this.monsterPos.z) < 1.2) {
+        this.monsterWpIdx = (this.monsterWpIdx + 1) % PATROL_WAYPOINTS.length;
+      }
+    }
+
+    if (this.attackCooldown > 0) this.attackCooldown -= dt;
+    const stepDx = tx - this.monsterPos.x;
+    const stepDz = tz - this.monsterPos.z;
+    const stepDist = Math.hypot(stepDx, stepDz);
+    if (stepDist > 0.15) {
+      const move = Math.min(stepDist, speed * dt);
+      this.monsterPos.x += (stepDx / stepDist) * move;
+      this.monsterPos.z += (stepDz / stepDist) * move;
+      this.monsterYaw = Math.atan2(stepDx, stepDz);
+    }
+  }
+
+  private updateAtmosphere(dt: number): void {
+    // Flickering fluorescent corridor lights
+    const t = performance.now() / 1000;
+    for (const zl of this.zoneLights) {
+      const powerBoost = this.powerRestored ? 1.38 : 0.72;
+      if (zl.flicker && !this.powerRestored && !this.settings.reducedFlashing) {
+        const wave = Math.sin(t * 9.5 + zl.phase) * Math.sin(t * 23 + zl.phase * 2);
+        zl.light.intensity = zl.baseIntensity * powerBoost * (wave > 0.75 ? 0.25 : 1.0);
+      } else {
+        zl.light.intensity = zl.baseIntensity * powerBoost;
+      }
+    }
+
+    // Thunderstorm lightning flashes
+    this.lightningTimer -= dt;
+    if (this.lightningTimer <= 0) {
+      this.lightningTimer = 11 + Math.random() * 14;
+      if (!this.settings.reducedFlashing) {
+        this.lightningFlash = 1.0;
+      }
+      if (this.active) this.audio.playThunder();
+    }
+    if (this.lightningFlash > 0) {
+      this.lightningFlash = Math.max(0, this.lightningFlash - dt * 2.4);
+    }
+    if (this.moonLight) {
+      this.moonLight.intensity = 0.42 + this.lightningFlash * 2.2;
+    }
+
+    // Periodic eerie distant school bell
+    this.bellTimer -= dt;
+    if (this.bellTimer <= 0) {
+      this.bellTimer = 38 + Math.random() * 22;
+      if (this.active) this.audio.playSchoolBell(0.45);
+    }
+
+    // Randomized eerie environmental audio cues (structural creaks, water drips, storm wind gusts)
+    const zone = resolveZoneName(this.pos.x, this.pos.y, this.pos.z);
+    const outdoor = this.isMenuOrbit || zone === 'Outdoor Courtyard' || zone === '2nd Floor Courtyard Terrace';
+    this.eerieCreakTimer -= dt;
+    if (this.eerieCreakTimer <= 0) {
+      this.eerieCreakTimer = 14 + Math.random() * 16;
+      if (this.active && !this.paused) this.audio.playEerieCreak();
+    }
+    this.waterDripTimer -= dt;
+    if (this.waterDripTimer <= 0) {
+      this.waterDripTimer = zone === 'Haunted Restrooms' ? 1.8 + Math.random() * 2.2 : 5.5 + Math.random() * 7;
+      if (this.active && !this.paused && !outdoor) {
+        this.audio.playWaterDrip(zone === 'Haunted Restrooms');
+      }
+    }
+    this.windGustTimer -= dt;
+    if (this.windGustTimer <= 0) {
+      this.windGustTimer = 10 + Math.random() * 12;
+      if (this.active && !this.paused) this.audio.playWindGust(outdoor);
+    }
+
+    // Subtle courtyard tree sway in storm wind
+    if (!this.settings.reducedMotion) {
+      for (const tr of this.swayTrees) {
+        tr.node.rotation.z = Math.sin(t * 0.9 + tr.phase) * 0.032 + Math.sin(t * 2.3 + tr.phase) * 0.012;
+        tr.node.rotation.x = Math.cos(t * 0.7 + tr.phase) * 0.022;
+      }
+    }
+
+    // Smooth door swings
+    for (const dv of this.doors.values()) {
+      const diff = dv.targetAngle - dv.pivot.rotation.y;
+      if (Math.abs(diff) > 0.005) {
+        dv.pivot.rotation.y += diff * Math.min(1, dt * 6);
+      }
+    }
+
+    // Flickering broken CRT TV static lights
+    if (!this.settings.reducedFlashing) {
+      for (const tv of this.tvStaticLights) {
+        const w = Math.sin(t * 17 + tv.phase) * Math.sin(t * 29 + tv.phase * 1.7);
+        tv.light.intensity = w > 0.65 ? 0.85 : w < -0.5 ? 0.18 : 0.44;
+      }
+    }
+
+    // Update moving Service Elevator
+    this.updateElevator(dt);
+
+    // Update low-sanity chromatic aberration & creeping 3D shadows
+    this.updateSanityPostProcess(dt);
+  }
+
+  private updateSanityPostProcess(dt: number): void {
+    const scene = this.scene;
+    if (!scene) return;
+
+    const inMenu = this.isMenuOrbit || !this.active;
+    const targetDread = inMenu ? 0 : Math.max(0, Math.min(1, (60 - this.sanity) / 60));
+    this.smoothedDread += (targetDread - this.smoothedDread) * Math.min(1, dt * 2.4);
+    const dread = this.smoothedDread;
+
+    const t = performance.now() / 1000;
+    const allowPulse = !this.settings.reducedMotion && !this.settings.reducedFlashing;
+    const breathe = allowPulse ? 0.86 + 0.14 * Math.sin(t * (1.7 + dread * 2.9)) : 1.0;
+
+    const scareSpike =
+      this.jumpscareShakeTimer > 0 && this.jumpscareDuration > 0
+        ? this.jumpscareShakeTimer / this.jumpscareDuration
+        : 0;
+    const sightSpike = inMenu ? 0 : this.sightIntensity;
+
+    // 1. Creeping 3D fog & ambient darkening pull shadows inward while keeping flashlight readable
+    const targetFogDensity = 0.028 + dread * dread * 0.017 * breathe;
+    scene.fogDensity += (targetFogDensity - scene.fogDensity) * Math.min(1, dt * 3.0);
+    scene.fogColor.set(
+      0.035 - dread * 0.014,
+      0.042 - dread * 0.024,
+      0.058 - dread * 0.03,
+    );
+    if (this.hemiLight) {
+      const targetHemi = 0.55 - dread * 0.21;
+      this.hemiLight.intensity += (targetHemi - this.hemiLight.intensity) * Math.min(1, dt * 2.5);
+    }
+
+    // 2. Post-process radial chromatic aberration, creeping vignette & film grain
+    const p = this.sanityPipeline;
+    if (!p) return;
+
+    const abScale = this.settings.reducedJumpscare ? 0.45 : 1.0;
+    const abBase = dread * dread * 38 * breathe;
+    const abSight = sightSpike * 15 * (allowPulse ? 0.85 + 0.15 * Math.sin(t * 7.5) : 1);
+    const abScare = scareSpike * 62;
+    p.chromaticAberration.aberrationAmount = (abBase + abSight + abScare) * abScale;
+
+    if (allowPulse && dread > 0.1) {
+      // Subtle slow lens drift around the viewport edges at low sanity
+      p.chromaticAberration.direction.set(
+        Math.sin(t * 0.9) * dread * 0.35,
+        Math.cos(t * 0.7) * dread * 0.25,
+      );
+    } else {
+      p.chromaticAberration.direction.set(0, 0);
+    }
+
+    p.imageProcessing.vignetteWeight = 1.2 + dread * 3.6 * breathe + sightSpike * 0.8 + scareSpike * 1.4;
+    p.imageProcessing.vignetteStretch = dread * 0.52;
+    p.imageProcessing.vignetteColor.set(
+      0.02 + dread * 0.11 + scareSpike * 0.2,
+      0.015 - dread * 0.008,
+      0.025 - dread * 0.012,
+      1,
+    );
+
+    p.grain.intensity = this.settings.reducedFlashing ? 2 + dread * 6 : 2 + dread * 15 + sightSpike * 4;
+  }
+
+  private update(dt: number): void {
+    this.updateAtmosphere(dt);
+
+    // Track real FPS
+    if (dt > 0.0001) {
+      this.fpsSamples.push(1 / dt);
+      if (this.fpsSamples.length > 20) this.fpsSamples.shift();
+    }
+
+    if (this.isMenuOrbit && this.camera) {
+      this.orbitAngle += dt * 0.14;
+      const radius = 10.5;
+      this.camera.position.set(Math.cos(this.orbitAngle) * radius, 3.2, Math.sin(this.orbitAngle) * radius);
+      this.camera.setTarget(new Vector3(0, 1.4, 0));
+      if (this.flashlight) this.flashlight.intensity = 0;
+      if (this.wardenRig) {
+        this.wardenRig.root.position.set(-4.5, 0, 5.2);
+        this.wardenRig.root.rotation.y = Math.atan2(4.5, -5.2);
+        this.wardenRig.animate(dt, 'patrol');
+      }
+      return;
+    }
+
+    if (!this.active || this.paused) return;
+
+    this.elapsedSec += dt;
+
+    // Touch look delta
+    if (this.mobileInput.lookDeltaX !== 0 || this.mobileInput.lookDeltaY !== 0) {
+      const tSens = 0.0042 * this.settings.touchSensitivity;
+      this.yaw += this.mobileInput.lookDeltaX * tSens;
+      this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch + this.mobileInput.lookDeltaY * tSens));
+      this.mobileInput.lookDeltaX = 0;
+      this.mobileInput.lookDeltaY = 0;
+    }
+
+    // Player movement
+    let inputX = this.mobileInput.moveX;
+    let inputZ = this.mobileInput.moveZ;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) inputZ += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) inputZ -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) inputX += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) inputX -= 1;
+
+    const len = Math.hypot(inputX, inputZ);
+    if (len > 1) {
+      inputX /= len;
+      inputZ /= len;
+    }
+
+    const wantsSprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.mobileInput.sprint;
+    this.crouching = this.mobileInput.crouch || this.crouching;
+    const moving = len > 0.08 && !this.hidingSpotId && !this.incapacitated && !this.circuitPuzzleOpen && !this.activeNote;
+    this.sprinting = moving && wantsSprint && this.stamina > 4 && !this.crouching;
+
+    if (this.sprinting) this.stamina = Math.max(0, this.stamina - dt * 20);
+    else this.stamina = Math.min(100, this.stamina + dt * 13);
+
+    const speed = this.sprinting ? 6.2 : this.crouching ? 2.1 : 3.9;
+    if (moving) {
+      const forwardX = Math.sin(this.yaw);
+      const forwardZ = Math.cos(this.yaw);
+      const rightX = Math.cos(this.yaw);
+      const rightZ = -Math.sin(this.yaw);
+      const moveX = (forwardX * inputZ + rightX * inputX) * speed * dt;
+      const moveZ = (forwardZ * inputZ + rightZ * inputX) * speed * dt;
+
+      if (!this.collidesAt(this.pos.x + moveX, this.pos.z)) this.pos.x += moveX;
+      if (!this.collidesAt(this.pos.x, this.pos.z + moveZ)) this.pos.z += moveZ;
+
+      this.audio.playFootstep(
+        this.sprinting,
+        this.crouching,
+        resolveFloorSurface(this.pos.x, this.pos.y, this.pos.z),
+      );
+      if (this.settings.cameraBob && !this.settings.reducedMotion) {
+        this.bobTimer += dt * (this.sprinting ? 13 : 8.5);
+      }
+    }
+
+    // Jump, gravity & walkable staircase / 2F terrace / elevator floor height
+    if (this.mobileInput.jumpQueued && this.grounded && !this.hidingSpotId) {
+      this.velY = 5.2;
+      this.grounded = false;
+    }
+    this.mobileInput.jumpQueued = false;
+
+    if (!this.hidingSpotId) {
+      const groundY = this.getFloorHeightAt(this.pos.x, this.pos.z, this.pos.y);
+      if (this.elevatorState === 'moving' && this.isPlayerInElevatorCab()) {
+        this.pos.y = this.elevatorY;
+        this.velY = 0;
+        this.grounded = true;
+      } else {
+        this.velY -= 14 * dt;
+        this.pos.y += this.velY * dt;
+        if (this.pos.y <= groundY + 0.08 && this.velY <= 0.6) {
+          this.pos.y = groundY;
+          this.velY = 0;
+          this.grounded = true;
+        } else if (groundY > this.pos.y && groundY - this.pos.y < 0.75) {
+          // Smoothly step up concrete stair treads
+          this.pos.y = groundY;
+          this.velY = 0;
+          this.grounded = true;
+        }
+      }
+    }
+
+    // Flashlight battery drain & low flicker
+    if (this.flashlightOn) {
+      this.battery = Math.max(0, this.battery - dt * 0.9);
+      if (this.battery <= 0) this.flashlightOn = false;
+    }
+
+    // Solo AI vs remote monster interpolation
+    if (!this.isMultiplayer) {
+      this.stepSoloMonster(dt);
+    }
+    const mdx = this.monsterPos.x - this.pos.x;
+    const mdz = this.monsterPos.z - this.pos.z;
+    const monsterDist = Math.hypot(mdx, mdz);
+    if (monsterDist < 12) this.sanity = Math.max(0, this.sanity - dt * 3.2);
+    else if (this.flashlightOn || this.powerRestored) this.sanity = Math.min(100, this.sanity + dt * 1.4);
+
+    // Direct Line-Of-Sight detection for dynamic intensifying chase music
+    const nowInSight = this.checkWardenLineOfSight(monsterDist);
+    if (nowInSight && !this.wardenInSight) {
+      this.audio.playSightSting(this.settings.reducedJumpscare);
+    }
+    this.wardenInSight = nowInSight;
+    if (nowInSight) {
+      const targetIntensity = Math.min(1, 0.55 + Math.max(0, 1 - monsterDist / 26) * 0.45);
+      this.sightIntensity = Math.min(1, this.sightIntensity + dt * 3.6);
+      if (this.sightIntensity > targetIntensity && monsterDist > 14) {
+        this.sightIntensity = targetIntensity;
+      }
+    } else {
+      this.sightIntensity = Math.max(0, this.sightIntensity - dt * 0.75);
+    }
+
+    // Cinematic 5-meter proximity jumpscare & sanity audio sting (with hysteresis reset at 7.5m)
+    if (this.jumpscareCooldown > 0) this.jumpscareCooldown = Math.max(0, this.jumpscareCooldown - dt);
+    if (this.jumpscareShakeTimer > 0) this.jumpscareShakeTimer = Math.max(0, this.jumpscareShakeTimer - dt);
+    if (monsterDist > 7.5) {
+      this.jumpscareArmed = true;
+    } else if (
+      monsterDist <= 5.0 &&
+      Math.abs(this.pos.y - this.monsterPos.y) < 2.2 &&
+      this.jumpscareArmed &&
+      this.jumpscareCooldown <= 0 &&
+      !this.hidingSpotId &&
+      !this.incapacitated
+    ) {
+      this.jumpscareArmed = false;
+      this.jumpscareCooldown = 8.5;
+      this.jumpscareDuration = this.settings.reducedMotion || this.settings.reducedJumpscare ? 0.28 : 0.65;
+      this.jumpscareShakeTimer = this.jumpscareDuration;
+      this.sanity = Math.max(0, this.sanity - 16);
+      this.audio.playProximityJumpscare(this.settings.reducedJumpscare);
+      if (this.settings.vibration && navigator.vibrate) {
+        navigator.vibrate(this.settings.reducedJumpscare ? [70] : [140, 45, 220]);
+      }
+      this.callbacks.onJumpscare?.(this.settings.reducedJumpscare ? 0.45 : 1.0);
+    }
+
+    // Relative stereo bearing angle for directional Warden footsteps
+    const relAngle = Math.atan2(mdx, mdz) - this.yaw;
+    this.audio.playMonsterProximity(
+      monsterDist,
+      this.monsterState === 'chase',
+      relAngle,
+      this.wardenInSight,
+    );
+
+    // Sync dynamic SFX beds (rain/indoor filter, soundscape, music box, LOS chase, mirror dread)
+    this.audioMixTimer += dt;
+    if (this.audioMixTimer >= 0.1) {
+      this.audioMixTimer = 0;
+      this.syncAudioState();
+    }
+
+    // Escape check
+    if (this.exitUnlocked && this.pos.z > 23.4) {
+      if (this.isMultiplayer) {
+        this.multiplayer?.sendAction('escape');
+      } else {
+        this.active = false;
+        const objs = this.computeObjectives();
+        this.callbacks.onGameEnd('victory', {
+          durationSec: Math.round(this.elapsedSec),
+          objectivesCompleted: objs.filter((o) => o.completed).length,
+          totalObjectives: objs.length,
+          playersCount: 1,
+        });
+        return;
+      }
+    }
+
+    // Position camera (first-person or third-person) with cinematic jumpscare shake & FOV punch
+    if (this.camera) {
+      const eyeH = this.hidingSpotId ? 0.95 : this.crouching ? 1.05 : 1.62;
+      const bob = moving && this.settings.cameraBob && !this.settings.reducedMotion ? Math.sin(this.bobTimer) * 0.045 : 0;
+      const scareProgress =
+        this.jumpscareShakeTimer > 0 && this.jumpscareDuration > 0
+          ? this.jumpscareShakeTimer / this.jumpscareDuration
+          : 0;
+      const allowMotion = !this.settings.reducedMotion && !this.settings.reducedJumpscare;
+      const shakeAmp = allowMotion ? scareProgress * 0.14 : 0;
+      const shakeX = shakeAmp > 0 ? (Math.random() - 0.5) * 2 * shakeAmp : 0;
+      const shakeY = shakeAmp > 0 ? (Math.random() - 0.5) * 1.4 * shakeAmp : 0;
+      const baseFovRad = (this.settings.fov * Math.PI) / 180;
+      this.camera.fov = allowMotion
+        ? baseFovRad + Math.sin(scareProgress * Math.PI) * 0.16
+        : baseFovRad;
+
+      const lookDir = new Vector3(
+        Math.sin(this.yaw) * Math.cos(this.pitch),
+        -Math.sin(this.pitch),
+        Math.cos(this.yaw) * Math.cos(this.pitch),
+      );
+
+      if (this.perspective === 'third' && !this.hidingSpotId) {
+        const camBack = 2.9;
+        this.camera.position.set(
+          this.pos.x - Math.sin(this.yaw) * camBack + shakeX,
+          this.pos.y + 2.05 + shakeY,
+          this.pos.z - Math.cos(this.yaw) * camBack,
+        );
+        this.camera.setTarget(new Vector3(this.pos.x + shakeX * 0.5, this.pos.y + 1.35 + shakeY * 0.5, this.pos.z));
+        if (this.selfRig) {
+          this.selfRig.root.setEnabled(true);
+          this.selfRig.root.position.copyFrom(this.pos);
+          this.selfRig.root.rotation.y = this.yaw;
+          this.selfRig.animate(dt, {
+            moving,
+            sprinting: this.sprinting,
+            crouching: this.crouching,
+            incapacitated: this.incapacitated,
+            flashlightOn: this.flashlightOn,
+          });
+        }
+      } else {
+        this.camera.position.set(this.pos.x + shakeX, this.pos.y + eyeH + bob + shakeY, this.pos.z);
+        this.camera.setTarget(this.camera.position.add(lookDir));
+        this.selfRig?.root.setEnabled(false);
+      }
+
+      if (this.flashlight) {
+        this.flashlight.position.set(this.pos.x, this.pos.y + eyeH - 0.12, this.pos.z);
+        this.flashlight.direction = lookDir;
+        const lowBatFlicker = this.battery < 18 && !this.settings.reducedFlashing ? (Math.sin(performance.now() * 0.04) > 0.2 ? 1 : 0.3) : 1;
+        const scareFlicker =
+          scareProgress > 0.25 && !this.settings.reducedFlashing
+            ? Math.sin(performance.now() * 0.085) > -0.15
+              ? 1
+              : 0.15
+            : 1;
+        this.flashlight.intensity = this.flashlightOn ? 3.8 * lowBatFlicker * scareFlicker : 0;
+      }
+    }
+
+    // Update Warden mesh
+    if (this.wardenRig) {
+      this.wardenRig.root.position.x += (this.monsterPos.x - this.wardenRig.root.position.x) * Math.min(1, dt * 9);
+      this.wardenRig.root.position.z += (this.monsterPos.z - this.wardenRig.root.position.z) * Math.min(1, dt * 9);
+      this.wardenRig.root.rotation.y = this.monsterYaw;
+      this.wardenRig.animate(dt, this.monsterState);
+    }
+
+    // Update remote connected classmates
+    for (const peer of this.remotePeers.values()) {
+      peer.rig.root.position.x += (peer.targetPos.x - peer.rig.root.position.x) * Math.min(1, dt * 10);
+      peer.rig.root.position.y += (peer.targetPos.y - peer.rig.root.position.y) * Math.min(1, dt * 10);
+      peer.rig.root.position.z += (peer.targetPos.z - peer.rig.root.position.z) * Math.min(1, dt * 10);
+      peer.rig.root.rotation.y = peer.targetYaw;
+      peer.rig.root.setEnabled(!peer.state.hiding && !peer.state.escaped);
+      peer.rig.animate(dt, {
+        moving: peer.state.moving,
+        sprinting: peer.state.sprinting,
+        crouching: peer.state.crouching,
+        incapacitated: peer.state.incapacitated,
+        flashlightOn: peer.state.flashlightOn,
+      });
+      peer.spot.position.set(peer.rig.root.position.x, peer.rig.root.position.y + 1.35, peer.rig.root.position.z);
+      peer.spot.direction = new Vector3(Math.sin(peer.targetYaw), -0.05, Math.cos(peer.targetYaw));
+      peer.spot.intensity = peer.state.flashlightOn && !peer.state.hiding ? 2.1 : 0;
+    }
+
+    // Update proximity voice attenuation
+    if (this.voice && this.remotePeers.size > 0) {
+      this.voice.updateProximity(
+        { x: this.pos.x, y: this.pos.y, z: this.pos.z },
+        Array.from(this.remotePeers.values()).map((p) => ({
+          id: p.id,
+          x: p.rig.root.position.x,
+          y: p.rig.root.position.y,
+          z: p.rig.root.position.z,
+          speaking: p.state.speaking,
+        })),
+      );
+    }
+
+    // Throttled multiplayer movement emit (15Hz)
+    this.netSendTimer += dt;
+    if (this.isMultiplayer && this.multiplayer && this.netSendTimer >= 0.066) {
+      this.netSendTimer = 0;
+      this.multiplayer.sendMove({
+        x: this.pos.x,
+        y: this.pos.y,
+        z: this.pos.z,
+        yaw: this.yaw,
+        pitch: this.pitch,
+        crouching: this.crouching,
+        sprinting: this.sprinting,
+        moving,
+        hiding: Boolean(this.hidingSpotId),
+        flashlightOn: this.flashlightOn,
+        speaking: Boolean(this.voice?.localSpeaking),
+      });
+    }
+
+    // Throttled HUD callback (10Hz)
+    this.hudEmitTimer += dt;
+    if (this.hudEmitTimer >= 0.1) {
+      this.hudEmitTimer = 0;
+      const interact = this.findNearestInteractable();
+      const fps = this.fpsSamples.length
+        ? Math.round(this.fpsSamples.reduce((a, b) => a + b, 0) / this.fpsSamples.length)
+        : 60;
+      this.callbacks.onHudUpdate({
+        health: Math.round(this.health),
+        stamina: Math.round(this.stamina),
+        sanity: Math.round(this.sanity),
+        battery: Math.round(this.battery),
+        flashlightOn: this.flashlightOn,
+        crouching: this.crouching,
+        sprinting: this.sprinting,
+        hiding: Boolean(this.hidingSpotId),
+        injured: this.health < 50,
+        incapacitated: this.incapacitated,
+        currentZone: resolveZoneName(this.pos.x, this.pos.y, this.pos.z),
+        interactionPrompt: interact?.prompt ?? null,
+        inventory: this.inventory,
+        objectives: this.computeObjectives(),
+        powerRestored: this.powerRestored,
+        circuitSolved: this.circuitSolved,
+        securityUnlocked: this.securityUnlocked,
+        exitUnlocked: this.exitUnlocked,
+        monsterDistance: Math.round(monsterDist),
+        monsterState: this.monsterState,
+        fps,
+        rendererType: this.rendererType,
+        perspective: this.perspective,
+        elapsedSec: Math.round(this.elapsedSec),
+        activeNote: this.activeNote,
+        circuitPuzzleOpen: this.circuitPuzzleOpen,
+      });
+    }
+  }
+
+  public getPlayerMapPosition(): { x: number; z: number; yaw: number; monsterX: number; monsterZ: number } {
+    return {
+      x: this.pos.x,
+      z: this.pos.z,
+      yaw: this.yaw,
+      monsterX: this.monsterPos.x,
+      monsterZ: this.monsterPos.z,
+    };
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.unsubMp?.();
+    window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('mousemove', this.handleMouseMove);
+    this.canvas.removeEventListener('click', this.handleCanvasClick);
+    this.audio.dispose();
+    this.selfRig?.dispose();
+    this.wardenRig?.dispose();
+    for (const peer of this.remotePeers.values()) {
+      peer.rig.dispose();
+      peer.spot.dispose();
+    }
+    this.remotePeers.clear();
+    this.sanityPipeline?.dispose();
+    this.sanityPipeline = null;
+    for (const asset of this.customAssets) {
+      try {
+        asset.dispose();
+      } catch {
+        // ignore
+      }
+    }
+    this.customAssets = [];
+    this.materials?.dispose();
+    this.scene?.dispose();
+    this.engine?.dispose();
+  }
+}

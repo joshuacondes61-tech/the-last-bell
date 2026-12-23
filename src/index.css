@@ -1,0 +1,113 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Cinzel", Georgia, serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --bg-obsidian: #07080a;
+  --surface-charcoal: #111318;
+  --surface-elevated: #171a21;
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --accent-crimson: #b91c1c;
+  --accent-crimson-bright: #dc2626;
+  --text-primary: #ece9e4;
+  --text-muted: #9ca3af;
+}
+
+html, body, #root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-obsidian);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  overscroll-behavior: none;
+  touch-action: none;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle horror film grain overlay - pointer-events none, low opacity */
+.horror-grain {
+  background-image: radial-gradient(rgba(255,255,255,0.03) 1px, transparent 0);
+  background-size: 4px 4px;
+}
+
+/* Custom hairline scrollbars for modal panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(255,255,255,0.02);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255,255,255,0.14);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(185,28,28,0.6);
+}
+
+@keyframes jumpscare-flash {
+  0% { opacity: 0; }
+  8% { opacity: 0.92; }
+  20% { opacity: 0.35; }
+  36% { opacity: 0.72; }
+  100% { opacity: 0; }
+}
+
+@keyframes jumpscare-warden {
+  0% { opacity: 0; transform: scale(0.86) translateY(6%); }
+  10% { opacity: 0.9; transform: scale(1.08) translateX(-1.5%) translateY(-1%); }
+  24% { opacity: 0.78; transform: scale(1.16) translateX(2%) translateY(0%); }
+  45% { opacity: 0.52; transform: scale(1.24) translateX(-1%) translateY(1%); }
+  100% { opacity: 0; transform: scale(1.32) translateY(2%); }
+}
+
+.animate-jumpscare-flash {
+  animation: jumpscare-flash 1.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-jumpscare-warden {
+  animation: jumpscare-warden 1.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes shadow-creep-a {
+  0%, 100% { transform: scale(1.04) translate(0%, 0%); opacity: 0.72; }
+  50% { transform: scale(0.95) translate(1.2%, 0.8%); opacity: 1; }
+}
+
+@keyframes shadow-creep-b {
+  0%, 100% { transform: scale(1.02) rotate(0deg); opacity: 0.65; }
+  50% { transform: scale(0.92) rotate(1.1deg); opacity: 0.98; }
+}
+
+.animate-shadow-creep-a {
+  animation: shadow-creep-a 6.5s ease-in-out infinite;
+}
+
+.animate-shadow-creep-b {
+  animation: shadow-creep-b 9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

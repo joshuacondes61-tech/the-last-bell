@@ -1,0 +1,177 @@
+import { useRef, useState, type TouchEvent } from 'react';
+import { Backpack, Flashlight, Hand, Mic, MicOff } from 'lucide-react';
+import type { MobileInputState } from '../game/GameEngine';
+
+interface MobileControlsProps {
+  onInput: (partial: Partial<MobileInputState>) => void;
+  onInteract: () => void;
+  onFlashlight: () => void;
+  onToggleInventory: () => void;
+  onToggleMic: () => void;
+  flashlightOn: boolean;
+  micMuted: boolean;
+  crouching: boolean;
+}
+
+/**
+ * Dedicated landscape-oriented smartphone touch interface.
+ * Virtual thumbstick on bottom-left, look drag surface across right half,
+ * and ergonomic action buttons clustered for thumb reach.
+ */
+export function MobileControls({
+  onInput,
+  onInteract,
+  onFlashlight,
+  onToggleInventory,
+  onToggleMic,
+  flashlightOn,
+  micMuted,
+  crouching,
+}: MobileControlsProps) {
+  const stickOrigin = useRef<{ x: number; y: number } | null>(null);
+  const lookLast = useRef<{ x: number; y: number } | null>(null);
+  const [knob, setKnob] = useState({ x: 0, y: 0 });
+  const [sprinting, setSprinting] = useState(false);
+
+  const onStickStart = (e: TouchEvent<HTMLDivElement>) => {
+    const t = e.touches[0];
+    if (!t) return;
+    stickOrigin.current = { x: t.clientX, y: t.clientY };
+  };
+
+  const onStickMove = (e: TouchEvent<HTMLDivElement>) => {
+    const origin = stickOrigin.current;
+    const t = e.touches[0];
+    if (!origin || !t) return;
+    const maxR = 42;
+    const dx = t.clientX - origin.x;
+    const dy = t.clientY - origin.y;
+    const dist = Math.hypot(dx, dy);
+    const clamped = Math.min(dist, maxR);
+    const angle = Math.atan2(dy, dx);
+    const kx = Math.cos(angle) * clamped;
+    const ky = Math.sin(angle) * clamped;
+    setKnob({ x: kx, y: ky });
+    onInput({ moveX: kx / maxR, moveZ: -ky / maxR });
+  };
+
+  const onStickEnd = () => {
+    stickOrigin.current = null;
+    setKnob({ x: 0, y: 0 });
+    onInput({ moveX: 0, moveZ: 0 });
+  };
+
+  const onLookStart = (e: TouchEvent<HTMLDivElement>) => {
+    const t = e.touches[0];
+    if (!t) return;
+    lookLast.current = { x: t.clientX, y: t.clientY };
+  };
+
+  const onLookMove = (e: TouchEvent<HTMLDivElement>) => {
+    const prev = lookLast.current;
+    const t = e.touches[0];
+    if (!prev || !t) return;
+    onInput({ lookDeltaX: t.clientX - prev.x, lookDeltaY: t.clientY - prev.y });
+    lookLast.current = { x: t.clientX, y: t.clientY };
+  };
+
+  const onLookEnd = () => {
+    lookLast.current = null;
+  };
+
+  return (
+    <div className="fixed inset-0 z-30 pointer-events-none lg:hidden">
+      {/* Right-half touch camera drag surface */}
+      <div
+        className="absolute right-0 top-14 bottom-32 left-1/2 pointer-events-auto"
+        onTouchStart={onLookStart}
+        onTouchMove={onLookMove}
+        onTouchEnd={onLookEnd}
+      />
+
+      {/* Left virtual movement thumbstick */}
+      <div
+        className="absolute left-6 bottom-6 w-28 h-28 rounded-full bg-black/35 border border-white/20 flex items-center justify-center pointer-events-auto touch-none"
+        onTouchStart={onStickStart}
+        onTouchMove={onStickMove}
+        onTouchEnd={onStickEnd}
+      >
+        <div
+          className="w-12 h-12 rounded-full bg-white/25 border border-white/40"
+          style={{ transform: `translate(${knob.x}px, ${knob.y}px)` }}
+        />
+      </div>
+
+      {/* Right thumb action cluster */}
+      <div className="absolute right-5 bottom-5 flex items-end gap-2.5 pointer-events-auto">
+        <button
+          onTouchStart={() => onToggleMic()}
+          className="w-12 h-12 rounded-full bg-black/55 border border-white/20 flex items-center justify-center text-stone-100"
+          aria-label="Toggle microphone"
+        >
+          {micMuted ? <MicOff className="w-5 h-5 text-red-400" /> : <Mic className="w-5 h-5 text-emerald-400" />}
+        </button>
+
+        <button
+          onTouchStart={() => onToggleInventory()}
+          className="w-12 h-12 rounded-full bg-black/55 border border-white/20 flex items-center justify-center text-stone-100"
+          aria-label="Inventory"
+        >
+          <Backpack className="w-5 h-5" />
+        </button>
+
+        <div className="flex flex-col gap-2">
+          <div className="flex gap-2">
+            <button
+              onTouchStart={() => {
+                setSprinting(true);
+                onInput({ sprint: true });
+              }}
+              onTouchEnd={() => {
+                setSprinting(false);
+                onInput({ sprint: false });
+              }}
+              className={`px-3 h-11 rounded-full border text-xs font-medium ${
+                sprinting ? 'bg-red-700 border-red-400 text-white' : 'bg-black/55 border-white/20 text-stone-200'
+              }`}
+            >
+              Run
+            </button>
+            <button
+              onTouchStart={() => onInput({ crouch: !crouching })}
+              className={`px-3 h-11 rounded-full border text-xs font-medium ${
+                crouching ? 'bg-amber-700 border-amber-400 text-white' : 'bg-black/55 border-white/20 text-stone-200'
+              }`}
+            >
+              Crouch
+            </button>
+            <button
+              onTouchStart={() => onInput({ jumpQueued: true })}
+              className="px-3 h-11 rounded-full bg-black/55 border border-white/20 text-xs font-medium text-stone-200"
+            >
+              Jump
+            </button>
+          </div>
+          <div className="flex gap-2 justify-end">
+            <button
+              onTouchStart={() => onFlashlight()}
+              className={`w-14 h-14 rounded-full border flex items-center justify-center ${
+                flashlightOn ? 'bg-amber-500/30 border-amber-300 text-amber-200' : 'bg-black/60 border-white/25 text-stone-300'
+              }`}
+              aria-label="Toggle flashlight"
+            >
+              <Flashlight className="w-6 h-6" />
+            </button>
+            <button
+              onTouchStart={() => onInteract()}
+              className="w-16 h-16 rounded-full bg-red-800/85 border border-red-400/70 flex items-center justify-center text-white"
+              aria-label="Interact"
+            >
+              <Hand className="w-7 h-7" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

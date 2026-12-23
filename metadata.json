@@ -1,0 +1,6 @@
+{
+  "name": "THE LAST BELL: Campus Nightmare",
+  "description": "A realistic 3D cooperative survival horror browser game by JOSHUA B CONDES for BSEE 1B. Explore an interconnected abandoned university campus, solve electrical puzzles, evade The Warden, and escape together.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

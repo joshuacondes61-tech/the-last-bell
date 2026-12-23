@@ -1,0 +1,123 @@
+{
+  "entities": {
+    "PrivateUserProfile": {
+      "title": "PrivateUserProfile",
+      "description": "Owner-only account settings, email, and facial image consent metadata.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 32 },
+        "profileVisibility": { "type": "string", "enum": ["class", "private"] },
+        "selfieConsentGranted": { "type": "boolean" },
+        "shareFaceWithTeam": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "profileVisibility", "selfieConsentGranted", "shareFaceWithTeam", "createdAt", "updatedAt"]
+    },
+    "PublicSurvivorProfile": {
+      "title": "PublicSurvivorProfile",
+      "description": "Non-PII survivor profile and 3D avatar customization visible to classmates when public.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 32 },
+        "isPublic": { "type": "boolean" },
+        "skinTone": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "hairStyle": { "type": "string", "enum": ["short", "parted", "bob", "tied", "buzz", "curly"] },
+        "hairColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "outfitType": { "type": "string", "enum": ["uniform", "hoodie", "labcoat", "jacket"] },
+        "outfitColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "backpackStyle": { "type": "string", "enum": ["canvas", "tactical", "satchel", "none"] },
+        "accessory": { "type": "string", "enum": ["glasses", "id_lanyard", "headphones", "cap", "none"] },
+        "xp": { "type": "number" },
+        "escapes": { "type": "number" },
+        "matchesPlayed": { "type": "number" },
+        "fastestEscapeSec": { "type": "number" },
+        "achievements": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "isPublic", "skinTone", "hairStyle", "hairColor", "outfitType", "outfitColor", "backpackStyle", "accessory", "xp", "escapes", "matchesPlayed", "fastestEscapeSec", "achievements", "updatedAt"]
+    },
+    "MatchRecord": {
+      "title": "MatchRecord",
+      "description": "Completed match summary owned by the signed-in survivor.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomCode": { "type": "string", "minLength": 4, "maxLength": 12, "pattern": "^[A-Z0-9\\-]+$" },
+        "mode": { "type": "string", "enum": ["escape", "solo"] },
+        "outcome": { "type": "string", "enum": ["escaped", "eliminated", "abandoned"] },
+        "durationSec": { "type": "number" },
+        "objectivesCompleted": { "type": "number" },
+        "totalObjectives": { "type": "number" },
+        "playersCount": { "type": "number" },
+        "xpEarned": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "roomCode", "mode", "outcome", "durationSec", "objectivesCompleted", "totalObjectives", "playersCount", "xpEarned", "createdAt"]
+    },
+    "LobbyMetadata": {
+      "title": "LobbyMetadata",
+      "description": "Lightweight metadata for an active cooperative room.",
+      "type": "object",
+      "properties": {
+        "roomCode": { "type": "string", "minLength": 4, "maxLength": 12, "pattern": "^[A-Z0-9]+$" },
+        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "mode": { "type": "string", "enum": ["escape"] },
+        "status": { "type": "string", "enum": ["waiting", "in_progress", "closed"] },
+        "playerCount": { "type": "number" },
+        "maxPlayers": { "type": "number" },
+        "isPrivate": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomCode", "hostUid", "hostName", "mode", "status", "playerCount", "maxPlayers", "isPrivate", "createdAt", "updatedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Opt-in public class leaderboard stats without any PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 32 },
+        "xp": { "type": "number" },
+        "escapes": { "type": "number" },
+        "fastestEscapeSec": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "section", "xp", "escapes", "fastestEscapeSec", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/PrivateUserProfile" },
+      "description": "Owner-isolated private user settings and consent flags."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicSurvivorProfile" },
+      "description": "Non-PII survivor profile, appearance settings, and stats."
+    },
+    "/matches/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchRecord" },
+      "description": "Historical match records scoped to ownerUid."
+    },
+    "/lobbies/{roomCode}": {
+      "schema": { "$ref": "#/entities/LobbyMetadata" },
+      "description": "Active multiplayer room metadata."
+    },
+    "/leaderboard/{userId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Class leaderboard statistics for players who opted in."
+    },
+    "/admins/{userId}": {
+      "schema": "AdminRoleMarker",
+      "description": "Read-only admin membership markers managed via console."
+    }
+  }
+}

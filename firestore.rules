@@ -1,0 +1,240 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 12 && code.matches('^[A-Z0-9]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'joshuacondes61@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isHexColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidPrivateUser(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'profileVisibility', 'selfieConsentGranted', 'shareFaceWithTeam', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'section', 'profileVisibility', 'selfieConsentGranted', 'shareFaceWithTeam', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && (!('section' in data) || (data.section is string && data.section.size() <= 32))
+        && data.profileVisibility is string && data.profileVisibility in ['class', 'private']
+        && data.selfieConsentGranted is bool
+        && data.shareFaceWithTeam is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'isPublic', 'skinTone', 'hairStyle', 'hairColor', 'outfitType', 'outfitColor', 'backpackStyle', 'accessory', 'xp', 'escapes', 'matchesPlayed', 'fastestEscapeSec', 'achievements', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'section', 'isPublic', 'skinTone', 'hairStyle', 'hairColor', 'outfitType', 'outfitColor', 'backpackStyle', 'accessory', 'xp', 'escapes', 'matchesPlayed', 'fastestEscapeSec', 'achievements', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && (!('section' in data) || (data.section is string && data.section.size() <= 32))
+        && data.isPublic is bool
+        && isHexColor(data.skinTone)
+        && data.hairStyle is string && data.hairStyle in ['short', 'parted', 'bob', 'tied', 'buzz', 'curly']
+        && isHexColor(data.hairColor)
+        && data.outfitType is string && data.outfitType in ['uniform', 'hoodie', 'labcoat', 'jacket']
+        && isHexColor(data.outfitColor)
+        && data.backpackStyle is string && data.backpackStyle in ['canvas', 'tactical', 'satchel', 'none']
+        && data.accessory is string && data.accessory in ['glasses', 'id_lanyard', 'headphones', 'cap', 'none']
+        && data.xp is number && data.xp >= 0 && data.xp <= 10000000
+        && data.escapes is number && data.escapes >= 0 && data.escapes <= 100000
+        && data.matchesPlayed is number && data.matchesPlayed >= 0 && data.matchesPlayed <= 100000
+        && data.fastestEscapeSec is number && data.fastestEscapeSec >= 0 && data.fastestEscapeSec <= 86400
+        && data.achievements is list && data.achievements.size() <= 16
+        && (data.achievements.size() == 0 || (data.achievements[0] is string && data.achievements[0].size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMatchRecord(data) {
+      return data.keys().hasAll(['ownerUid', 'roomCode', 'mode', 'outcome', 'durationSec', 'objectivesCompleted', 'totalObjectives', 'playersCount', 'xpEarned', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'roomCode', 'mode', 'outcome', 'durationSec', 'objectivesCompleted', 'totalObjectives', 'playersCount', 'xpEarned', 'createdAt'])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.roomCode is string && data.roomCode.size() >= 4 && data.roomCode.size() <= 12 && data.roomCode.matches('^[A-Z0-9\\-]+$')
+        && data.mode is string && data.mode in ['escape', 'solo']
+        && data.outcome is string && data.outcome in ['escaped', 'eliminated', 'abandoned']
+        && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 14400
+        && data.objectivesCompleted is number && data.objectivesCompleted >= 0 && data.objectivesCompleted <= 20
+        && data.totalObjectives is number && data.totalObjectives >= 1 && data.totalObjectives <= 20
+        && data.playersCount is number && data.playersCount >= 1 && data.playersCount <= 8
+        && data.xpEarned is number && data.xpEarned >= 0 && data.xpEarned <= 5000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLobby(data, roomCode) {
+      return data.keys().hasAll(['roomCode', 'hostUid', 'hostName', 'mode', 'status', 'playerCount', 'maxPlayers', 'isPrivate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['roomCode', 'hostUid', 'hostName', 'mode', 'status', 'playerCount', 'maxPlayers', 'isPrivate', 'createdAt', 'updatedAt'])
+        && data.roomCode is string && data.roomCode == roomCode && isValidRoomCode(data.roomCode)
+        && data.hostUid is string && isValidId(data.hostUid)
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 40
+        && data.mode is string && data.mode in ['escape']
+        && data.status is string && data.status in ['waiting', 'in_progress', 'closed']
+        && data.playerCount is number && data.playerCount >= 1 && data.playerCount <= 8
+        && data.maxPlayers is number && data.maxPlayers >= 2 && data.maxPlayers <= 8
+        && data.isPrivate is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'section', 'xp', 'escapes', 'fastestEscapeSec', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'section', 'xp', 'escapes', 'fastestEscapeSec', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && data.section is string && data.section.size() <= 32
+        && data.xp is number && data.xp >= 0 && data.xp <= 10000000
+        && data.escapes is number && data.escapes >= 0 && data.escapes <= 100000
+        && data.fastestEscapeSec is number && data.fastestEscapeSec >= 0 && data.fastestEscapeSec <= 86400
+        && data.updatedAt is timestamp;
+    }
+
+    // Private PII user records: owner or admin only
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPrivateUser(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidPrivateUser(incoming(), userId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'section', 'profileVisibility', 'selfieConsentGranted', 'shareFaceWithTeam', 'email', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Non-PII public survivor profile & 3D avatar customization
+    match /publicProfiles/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || existing().isPublic == true || isAdmin());
+      allow list: if isSignedIn() && (resource.data.isPublic == true || resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'section', 'isPublic', 'skinTone', 'hairStyle', 'hairColor', 'outfitType', 'outfitColor', 'backpackStyle', 'accessory', 'xp', 'escapes', 'matchesPlayed', 'fastestEscapeSec', 'achievements', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Match history scoped strictly to owner
+    match /matches/{matchId} {
+      allow get: if isValidId(matchId) && isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(matchId)
+        && isValidMatchRecord(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(matchId) && isAdmin();
+    }
+
+    // Active multiplayer room metadata
+    match /lobbies/{roomCode} {
+      allow get: if isValidRoomCode(roomCode) && isSignedIn() && (existing().isPrivate == false || existing().hostUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.isPrivate == false || resource.data.hostUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'waiting'
+        && isValidLobby(incoming(), roomCode)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && isValidLobby(incoming(), roomCode)
+        && incoming().roomCode == existing().roomCode
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().status != 'closed'
+            && existing().hostUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'playerCount', 'hostName', 'isPrivate', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidRoomCode(roomCode) && (isAdmin() || (isSignedIn() && existing().hostUid == request.auth.uid));
+    }
+
+    // Class leaderboard (zero PII, opt-in)
+    match /leaderboard/{userId} {
+      allow get: if isValidId(userId) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.xp >= 0;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidLeaderboardEntry(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidLeaderboardEntry(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'section', 'xp', 'escapes', 'fastestEscapeSec', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Admin membership markers: read-only from clients
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list, create, update, delete: if false;
+    }
+  }
+}
