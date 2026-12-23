@@ -48,7 +48,9 @@ import { CircuitPuzzleModal } from './components/CircuitPuzzleModal';
 import { DeveloperConsoleModal } from './components/DeveloperConsoleModal';
 import { InfoModal } from './components/InfoModal';
 import { MobileControls } from './components/MobileControls';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { ProfileModal } from './components/ProfileModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsModal } from './components/SettingsModal';
 
 type OverlayModal =
@@ -123,6 +125,18 @@ function createGuestProfile(): StoredPlayerProfile {
   };
 }
 
+function detectDefaultGraphics(): GameSettings['graphics'] {
+  if (typeof window === 'undefined') return 'medium';
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const mem = nav.deviceMemory ?? 8;
+  const cores = navigator.hardwareConcurrency ?? 4;
+  const isMobile = /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent);
+  if (mem <= 3 || cores <= 2) return 'low';
+  if (isMobile || mem <= 4 || cores <= 4) return 'low';
+  if (mem <= 6 || cores <= 6) return 'medium';
+  return 'high';
+}
+
 function loadSettings(): GameSettings {
   try {
     const saved = localStorage.getItem('tlb_settings');
@@ -130,7 +144,7 @@ function loadSettings(): GameSettings {
   } catch {
     // ignore
   }
-  return { ...DEFAULT_SETTINGS };
+  return { ...DEFAULT_SETTINGS, graphics: detectDefaultGraphics() };
 }
 
 function formatClock(sec: number): string {
@@ -496,97 +510,97 @@ function GameShell() {
       {phase === 'playing' && hud.sanity < 58 && (() => {
         const dread = Math.max(0, Math.min(1, (58 - hud.sanity) / 58));
         const motionOk = !settings.reducedMotion && !settings.reducedFlashing;
+        const lowTier = settings.graphics === 'low';
         return (
           <div className="pointer-events-none fixed inset-0 overflow-hidden z-10" aria-hidden="true">
             {/* Subtle edge chromatic split ring */}
             <div
               className="absolute inset-0"
               style={{
-                opacity: dread * 0.45,
-                boxShadow: `inset ${Math.round(dread * 12)}px 0 ${Math.round(dread * 28)}px rgba(220,38,38,0.28), inset -${Math.round(dread * 12)}px 0 ${Math.round(dread * 28)}px rgba(34,211,238,0.22)`,
+                opacity: dread * (lowTier ? 0.52 : 0.45),
+                boxShadow: `inset ${Math.round(dread * 14)}px 0 ${Math.round(dread * 28)}px rgba(220,38,38,0.28), inset -${Math.round(dread * 14)}px 0 ${Math.round(dread * 28)}px rgba(34,211,238,0.22)`,
               }}
             />
-            {/* Creeping organic shadow tendrils curling inward from viewport corners */}
-            <svg
-              viewBox="0 0 1000 600"
-              preserveAspectRatio="none"
-              className={`absolute inset-0 w-full h-full ${motionOk ? 'animate-shadow-creep-a' : ''}`}
-              style={{ opacity: dread * 0.72 }}
-            >
-              <defs>
-                <filter id="sanity-blur" x="-15%" y="-15%" width="130%" height="130%">
-                  <feGaussianBlur stdDeviation="16" />
-                </filter>
-              </defs>
-              <g filter="url(#sanity-blur)" fill="#050508">
-                {/* Top-left & bottom-left encroaching wisps */}
-                <path d="M-40,-30 L280,-30 Q180,65 135,140 Q95,90 40,185 Q15,245 -40,310 Z" />
-                <path d="M-40,630 L290,630 Q190,545 145,465 Q80,505 35,415 Q12,350 -40,295 Z" />
-                {/* Top-right & bottom-right encroaching wisps */}
-                <path d="M1040,-30 L720,-30 Q810,70 865,135 Q915,85 955,190 Q985,255 1040,315 Z" />
-                <path d="M1040,630 L710,630 Q805,535 860,460 Q920,515 960,410 Q990,340 1040,290 Z" />
-              </g>
-            </svg>
-            {/* Secondary slower shadow veil closing from top & bottom edges at critical sanity */}
-            {hud.sanity < 38 && (
-              <svg
-                viewBox="0 0 1000 600"
-                preserveAspectRatio="none"
-                className={`absolute inset-0 w-full h-full ${motionOk ? 'animate-shadow-creep-b' : ''}`}
-                style={{ opacity: Math.min(1, (38 - hud.sanity) / 38) * 0.58 }}
-              >
-                <g filter="url(#sanity-blur)" fill="#070306">
-                  <path d="M0,-25 L1000,-25 L1000,72 Q820,42 660,96 Q500,32 330,92 Q170,40 0,76 Z" />
-                  <path d="M0,625 L1000,625 L1000,528 Q840,560 675,504 Q500,568 320,508 Q160,558 0,522 Z" />
-                </g>
-              </svg>
+            {lowTier ? (
+              /* GPU-cheap radial corner creeping shadows for low-end & mobile devices */
+              <div
+                className="absolute inset-0"
+                style={{
+                  opacity: dread * 0.82,
+                  background:
+                    'radial-gradient(ellipse at 0% 0%, rgba(4,4,8,0.9) 0%, transparent 48%), radial-gradient(ellipse at 100% 0%, rgba(4,4,8,0.9) 0%, transparent 48%), radial-gradient(ellipse at 0% 100%, rgba(4,4,8,0.92) 0%, transparent 50%), radial-gradient(ellipse at 100% 100%, rgba(4,4,8,0.92) 0%, transparent 50%)',
+                }}
+              />
+            ) : (
+              <>
+                <svg
+                  viewBox="0 0 1000 600"
+                  preserveAspectRatio="none"
+                  className={`absolute inset-0 w-full h-full ${motionOk ? 'animate-shadow-creep-a' : ''}`}
+                  style={{ opacity: dread * 0.72 }}
+                >
+                  <defs>
+                    <filter id="sanity-blur" x="-15%" y="-15%" width="130%" height="130%">
+                      <feGaussianBlur stdDeviation="16" />
+                    </filter>
+                  </defs>
+                  <g filter="url(#sanity-blur)" fill="#050508">
+                    <path d="M-40,-30 L280,-30 Q180,65 135,140 Q95,90 40,185 Q15,245 -40,310 Z" />
+                    <path d="M-40,630 L290,630 Q190,545 145,465 Q80,505 35,415 Q12,350 -40,295 Z" />
+                    <path d="M1040,-30 L720,-30 Q810,70 865,135 Q915,85 955,190 Q985,255 1040,315 Z" />
+                    <path d="M1040,630 L710,630 Q805,535 860,460 Q920,515 960,410 Q990,340 1040,290 Z" />
+                  </g>
+                </svg>
+                {hud.sanity < 38 && (
+                  <svg
+                    viewBox="0 0 1000 600"
+                    preserveAspectRatio="none"
+                    className={`absolute inset-0 w-full h-full ${motionOk ? 'animate-shadow-creep-b' : ''}`}
+                    style={{ opacity: Math.min(1, (38 - hud.sanity) / 38) * 0.58 }}
+                  >
+                    <g filter="url(#sanity-blur)" fill="#070306">
+                      <path d="M0,-25 L1000,-25 L1000,72 Q820,42 660,96 Q500,32 330,92 Q170,40 0,76 Z" />
+                      <path d="M0,625 L1000,625 L1000,528 Q840,560 675,504 Q500,568 320,508 Q160,558 0,522 Z" />
+                    </g>
+                  </svg>
+                )}
+              </>
             )}
           </div>
         );
       })()}
 
-      {/* Cinematic 5m Warden Proximity Jumpscare Overlay */}
+      {/* Cinematic 5m Warden Proximity Jumpscare Overlay using the uploaded monster design */}
       {jumpscare && phase === 'playing' && (
         <div
           key={jumpscare.id}
           className="pointer-events-none fixed inset-0 z-30 overflow-hidden flex items-center justify-center"
         >
-          {/* Crimson sanity flash & tunnel vision vignette */}
           <div
             className={settings.reducedFlashing ? 'absolute inset-0 transition-opacity duration-500' : 'absolute inset-0 animate-jumpscare-flash'}
             style={{
               opacity: settings.reducedFlashing ? jumpscare.intensity * 0.35 : 1,
               background:
-                'radial-gradient(circle at center, rgba(127,29,29,0.12) 15%, rgba(153,27,27,0.58) 68%, rgba(7,2,2,0.94) 100%)',
+                'radial-gradient(circle at center, rgba(127,29,29,0.12) 15%, rgba(153,27,27,0.62) 68%, rgba(4,1,2,0.96) 100%)',
             }}
           />
 
-          {/* Looming silhouette of The Warden with glowing ember eyes & brass bell collar */}
           <div
-            className={settings.reducedMotion || settings.reducedJumpscare ? 'relative opacity-35' : 'relative animate-jumpscare-warden'}
+            className={settings.reducedMotion || settings.reducedJumpscare ? 'relative opacity-40' : 'relative animate-jumpscare-warden'}
             style={{ opacity: jumpscare.intensity }}
           >
-            <svg
-              viewBox="0 0 360 420"
-              className="w-[75vw] max-w-[460px] h-auto drop-shadow-[0_0_45px_rgba(185,28,28,0.65)]"
+            <img
+              src="/assets/warden_jumpscare.jpg"
+              alt=""
               aria-hidden="true"
-            >
-              {/* Broad weathered hat brim */}
-              <ellipse cx="180" cy="112" rx="124" ry="20" fill="#070709" />
-              <path d="M118 110 L132 34 Q180 20 228 34 L242 110 Z" fill="#0b0b0f" />
-              {/* Shadowed visage */}
-              <ellipse cx="180" cy="158" rx="52" ry="66" fill="#060608" />
-              {/* Hollow crimson eyes */}
-              <ellipse cx="160" cy="154" rx="10" ry="4.5" fill="#ff2e2e" />
-              <ellipse cx="200" cy="154" rx="10" ry="4.5" fill="#ff2e2e" />
-              <ellipse cx="160" cy="154" rx="4" ry="2.2" fill="#ffe4e6" />
-              <ellipse cx="200" cy="154" rx="4" ry="2.2" fill="#ffe4e6" />
-              {/* Shoulders & tattered trench coat */}
-              <path d="M32 420 L58 242 Q120 205 180 206 Q240 205 302 242 L328 420 Z" fill="#08080b" />
-              {/* Cracked brass school bell collar */}
-              <path d="M158 232 L202 232 L214 276 Q180 288 146 276 Z" fill="#8f6e34" opacity="0.82" />
-              <circle cx="180" cy="284" r="6" fill="#5c441e" opacity="0.9" />
-            </svg>
+              className="w-[82vw] max-w-[540px] h-auto object-contain select-none"
+              style={{
+                mixBlendMode: 'lighten',
+                maskImage: 'radial-gradient(ellipse at center, black 55%, transparent 96%)',
+                WebkitMaskImage: 'radial-gradient(ellipse at center, black 55%, transparent 96%)',
+                filter: 'drop-shadow(0 0 38px rgba(185,28,28,0.75)) contrast(1.08)',
+              }}
+            />
           </div>
         </div>
       )}
@@ -607,6 +621,7 @@ function GameShell() {
               BSEE 1B · Cooperative Survival Horror
             </div>
             <div className="flex items-center gap-3">
+              <PWAInstallButton />
               {isOwnerAdmin && (
                 <button
                   onClick={() => setModal('dev')}
@@ -1167,6 +1182,8 @@ function GameShell() {
       )}
 
       {modal === 'dev' && <DeveloperConsoleModal onClose={() => setModal('none')} />}
+
+      <OfflineIndicator />
     </div>
   );
 }

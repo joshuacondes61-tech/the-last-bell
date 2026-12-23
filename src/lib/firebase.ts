@@ -8,7 +8,7 @@ import {
   type User,
 } from 'firebase/auth';
 import {
-  getFirestore,
+  initializeFirestore,
   doc,
   getDoc,
   getDocFromServer,
@@ -29,7 +29,13 @@ import type { CharacterAppearance } from '../game/types';
 export const DEVELOPER_EMAIL = 'joshuacondes61@gmail.com';
 
 export const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = initializeFirestore(
+  app,
+  {
+    experimentalForceLongPolling: true,
+  },
+  firebaseConfig.firestoreDatabaseId,
+);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -90,15 +96,22 @@ let connectionChecked = false;
 export async function testConnection(): Promise<boolean> {
   if (connectionChecked) return true;
   connectionChecked = true;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
+      return true; // rules are active & backend is reachable
+    }
+    if (msg.includes('the client is offline')) {
+      console.warn('Firestore is currently offline; continuing with local/offline mode.');
       return false;
     }
-    return true; // permission-denied just means rules are active & online
+    return true;
   }
 }
 

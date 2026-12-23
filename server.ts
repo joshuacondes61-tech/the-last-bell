@@ -976,8 +976,55 @@ async function startServer(): Promise<void> {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // Serve a no-WebSocket /@vite/client shim when HMR/WS are disabled so proxied
+    // previews never emit "[vite] Error: WebSocket closed without opened." while
+    // keeping CSS injection (updateStyle/removeStyle) and our /ws multiplayer socket intact.
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript');
+      res.send(`
+const sheetsMap = new Map();
+export class ErrorOverlay extends HTMLElement {}
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  }
+  style.textContent = content;
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function injectQuery(url, queryToInject) {
+  if (!url.startsWith('.') && !url.startsWith('/')) return url;
+  const [pathname, hash] = url.split('#');
+  const [base, search] = pathname.split('?');
+  return \`\${base}?\${queryToInject}\${search ? '&' + search : ''}\${hash ? '#' + hash : ''}\`;
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+`);
     });
     app.use(vite.middlewares);
   } else {
