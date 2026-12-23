@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="46%" r="60%">
+      <stop offset="0%" stop-color="#2b0d11" />
+      <stop offset="52%" stop-color="#11090c" />
+      <stop offset="100%" stop-color="#07080a" />
+    </radialGradient>
+    <linearGradient id="bellMetal" x1="25%" y1="0%" x2="78%" y2="100%">
+      <stop offset="0%" stop-color="#e3c08d" />
+      <stop offset="35%" stop-color="#a87544" />
+      <stop offset="72%" stop-color="#5c3921" />
+      <stop offset="100%" stop-color="#2b1911" />
+    </linearGradient>
+    <linearGradient id="bellRim" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4d2c19" />
+      <stop offset="32%" stop-color="#d9b47d" />
+      <stop offset="68%" stop-color="#8c5a32" />
+      <stop offset="100%" stop-color="#3a2013" />
+    </linearGradient>
+    <radialGradient id="ember" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ef4444" stop-opacity="0.95" />
+      <stop offset="50%" stop-color="#991b1b" stop-opacity="0.4" />
+      <stop offset="100%" stop-color="#991b1b" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <rect width="512" height="512" fill="url(#bgGlow)" />
+
+  <!-- Subtle gothic border ring -->
+  <rect x="28" y="28" width="456" height="456" rx="76" fill="none" stroke="#991b1b" stroke-opacity="0.45" stroke-width="5" />
+  <circle cx="256" cy="256" r="192" fill="none" stroke="#d9b47d" stroke-opacity="0.16" stroke-width="2" />
+
+  <!-- Eerie soundwave arcs -->
+  <path d="M108 190 A160 160 0 0 0 108 322" fill="none" stroke="#dc2626" stroke-opacity="0.45" stroke-width="7" stroke-linecap="round" />
+  <path d="M404 190 A160 160 0 0 1 404 322" fill="none" stroke="#dc2626" stroke-opacity="0.45" stroke-width="7" stroke-linecap="round" />
+  <path d="M74 156 A206 206 0 0 0 74 356" fill="none" stroke="#dc2626" stroke-opacity="0.22" stroke-width="5" stroke-linecap="round" />
+  <path d="M438 156 A206 206 0 0 1 438 356" fill="none" stroke="#dc2626" stroke-opacity="0.22" stroke-width="5" stroke-linecap="round" />
+
+  <!-- Glowing red backdrop behind clapper -->
+  <circle cx="256" cy="368" r="78" fill="url(#ember)" />
+
+  <!-- Crown loop -->
+  <path d="M234 114 C234 86, 278 86, 278 114" fill="none" stroke="url(#bellRim)" stroke-width="16" stroke-linecap="round" />
+
+  <!-- Bell body -->
+  <path
+    d="M256 112
+       C198 112, 166 154, 158 228
+       C151 284, 134 316, 108 344
+       C100 353, 106 368, 118 368
+       L394 368
+       C406 368, 412 353, 404 344
+       C378 316, 361 284, 354 228
+       C346 154, 314 112, 256 112 Z"
+    fill="url(#bellMetal)"
+    stroke="#1c110c"
+    stroke-width="6"
+  />
+
+  <!-- Specular highlight -->
+  <path
+    d="M214 142 C188 166, 178 206, 174 252 C171 284, 159 314, 144 334"
+    fill="none"
+    stroke="#f5e3c3"
+    stroke-opacity="0.35"
+    stroke-width="10"
+    stroke-linecap="round"
+  />
+
+  <!-- Bell rim lip -->
+  <rect x="104" y="348" width="304" height="26" rx="13" fill="url(#bellRim)" stroke="#1c110c" stroke-width="5" />
+
+  <!-- Hairline fracture crack glowing red -->
+  <path
+    d="M276 196 L262 238 L280 266 L264 306 L274 348"
+    fill="none"
+    stroke="#ef4444"
+    stroke-width="5.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Bell clapper -->
+  <circle cx="256" cy="398" r="26" fill="#dc2626" stroke="#1a0909" stroke-width="5" />
+  <circle cx="248" cy="390" r="8" fill="#fca5a5" fill-opacity="0.55" />
+</svg>

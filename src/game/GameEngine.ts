@@ -132,6 +132,7 @@ export class CampusGameEngine {
   private moonLight: DirectionalLight | null = null;
   private sanityPipeline: DefaultRenderingPipeline | null = null;
   private smoothedDread = 0;
+  private lightCullTimer = 0;
   private rainSystem: ParticleSystem | null = null;
   private dustSystem: ParticleSystem | null = null;
   private zoneLights: Array<{ light: PointLight; baseIntensity: number; flicker: boolean; indoor: boolean; phase: number }> = [];
@@ -277,10 +278,11 @@ export class CampusGameEngine {
   public async init(): Promise<string> {
     // WebGPU first with automatic WebGL 2 fallback
     let engine: Engine | WebGPUEngine | null = null;
+    const wantAA = this.settings.graphics !== 'low';
     if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
       let wgpu: WebGPUEngine | null = null;
       try {
-        wgpu = new WebGPUEngine(this.canvas, { antialias: true, adaptToDeviceRatio: true });
+        wgpu = new WebGPUEngine(this.canvas, { antialias: wantAA, adaptToDeviceRatio: true });
         await wgpu.initAsync();
         engine = wgpu;
         this.rendererType = 'WebGPU';
@@ -290,10 +292,11 @@ export class CampusGameEngine {
       }
     }
     if (!engine) {
-      engine = new Engine(this.canvas, true, {
+      engine = new Engine(this.canvas, wantAA, {
         preserveDrawingBuffer: false,
         stencil: true,
         adaptToDeviceRatio: true,
+        powerPreference: 'high-performance',
       });
       this.rendererType = engine.webGLVersion >= 2 ? 'WebGL 2' : 'WebGL 1';
     }
@@ -322,10 +325,10 @@ export class CampusGameEngine {
     this.moonLight.diffuse = new Color3(0.55, 0.68, 0.88);
     this.moonLight.intensity = 0.42;
 
-    // Main camera
+    // Main camera (tighter minZ/maxZ dramatically improves depth buffer precision and kills z-fighting)
     const camera = new FreeCamera('player_cam', new Vector3(0, 2.2, -18), scene);
-    camera.minZ = 0.12;
-    camera.maxZ = 95;
+    camera.minZ = 0.22;
+    camera.maxZ = 82;
     camera.fov = (this.settings.fov * Math.PI) / 180;
     this.camera = camera;
 
@@ -413,7 +416,7 @@ export class CampusGameEngine {
   };
 
   private baseScale(): number {
-    return { low: 1.75, medium: 1.25, high: 1, ultra: 0.85 }[this.settings.graphics];
+    return { low: 2.0, medium: 1.4, high: 1, ultra: 0.85 }[this.settings.graphics];
   }
 
   private updateAdaptiveQuality(dt: number, fps: number): void {
@@ -597,7 +600,7 @@ export class CampusGameEngine {
         for (const side of [-1, 1] as const) {
           const face = MeshBuilder.CreatePlane(`door_face_${d.id}_${side}`, { width: d.width - 0.075, height: d.height - 0.04 }, scene);
           face.parent = panel;
-          face.position.set(0, 0, side * 0.073);
+          face.position.set(0, 0, side * 0.082);
           face.rotation.y = side > 0 ? Math.PI : 0;
           face.material = woodDoorFaceMat;
         }
@@ -984,8 +987,7 @@ export class CampusGameEngine {
     wall('exit_alc_right','z',5.2,23,31.2,[],m.wallConcrete);
     wall('exit_alc_back','x',31,-5.4,5.4,[],m.wallConcrete);
     wall('court_s_facade','x',-11,-11,9,[win(-5.7,1.8),door('door_entrance_court'),win(5.7,1.8)]);
-    wall('security_north','x',-11,9,23,[win(16,2.4)],m.wallLab);
-    wall('security_east','z',23,-21.2,-11,[win(-16,1.8)],m.wallLab);
+    wall('security_north','x',-11,9,31.2,[win(16,2.4),win(26,2.4)],m.wallLab);
     wall('admin_partition','z',-8,-21.2,-11,[door('door_admin')],m.wallWood);
     wall('security_partition','z',9,-21.2,-11,[door('door_security')],m.wallLab);
     wall('restroom_partition','z',-19,-21.2,-11,[door('door_restrooms')]);
@@ -1953,10 +1955,31 @@ export class CampusGameEngine {
     }
     if (this.rainSystem) {
       this.rainSystem.emitRate =
-        next.graphics === 'low' ? 120 : next.graphics === 'medium' ? 280 : next.graphics === 'high' ? 450 : 720;
+        next.graphics === 'low' ? 45 : next.graphics === 'medium' ? 180 : next.graphics === 'high' ? 360 : 580;
     }
     if (this.dustSystem) {
-      this.dustSystem.emitRate = next.graphics === 'low' ? 0 : next.graphics === 'medium' ? 14 : 30;
+      this.dustSystem.emitRate = next.graphics === 'low' ? 0 : next.graphics === 'medium' ? 10 : next.graphics === 'high' ? 22 : 30;
+    }
+    // Toggle expensive post-processing pipeline cleanly off on Low preset for budget GPUs
+    if (this.sanityPipeline) {
+      const enablePost = next.graphics !== 'low';
+      this.sanityPipeline.chromaticAberrationEnabled = enablePost;
+      this.sanityPipeline.imageProcessingEnabled = enablePost;
+      this.sanityPipeline.grainEnabled = enablePost && (next.graphics === 'high' || next.graphics === 'ultra');
+    }
+    // Cap simultaneous lights per PBR material & disable bump maps on Low preset to stop flicker & boost FPS
+    if (this.scene) {
+      const maxLights =
+        next.graphics === 'low' ? 4 : next.graphics === 'medium' ? 6 : 8;
+      const bumpLevel = next.graphics === 'low' ? 0 : next.graphics === 'medium' ? 0.22 : 0.35;
+      for (const m of this.scene.materials) {
+        if (m instanceof PBRMaterial) {
+          m.maxSimultaneousLights = maxLights;
+          if (m.bumpTexture) {
+            m.bumpTexture.level = bumpLevel;
+          }
+        }
+      }
     }
     this.audio.setVolumes(next.masterVolume, next.ambientVolume);
   }
@@ -2944,6 +2967,41 @@ export class CampusGameEngine {
       }
     }
 
+    // Throttled PointLight distance culler: keeps only the nearest lights active so shaders never pop/flicker
+    this.lightCullTimer -= dt;
+    if (this.lightCullTimer <= 0 && this.scene && this.camera) {
+      this.lightCullTimer = 0.22;
+      const camPos = this.camera.position;
+      const maxActivePoint =
+        this.settings.graphics === 'low'
+          ? 3
+          : this.settings.graphics === 'medium'
+            ? 5
+            : this.settings.graphics === 'high'
+              ? 7
+              : 10;
+      const maxDistSq = this.settings.graphics === 'low' ? 22 * 22 : 30 * 30;
+      const candidates: Array<{ light: PointLight; distSq: number }> = [];
+      for (const lt of this.scene.lights) {
+        if (!(lt instanceof PointLight)) continue;
+        if (lt.name === 'elev_cab_light' || lt.name === 'exit_beacon') {
+          lt.setEnabled(true);
+          continue;
+        }
+        const wp = lt.getAbsolutePosition();
+        const dSq = Vector3.DistanceSquared(camPos, wp);
+        if (dSq > maxDistSq) {
+          lt.setEnabled(false);
+        } else {
+          candidates.push({ light: lt, distSq: dSq });
+        }
+      }
+      candidates.sort((a, b) => a.distSq - b.distSq);
+      for (let i = 0; i < candidates.length; i++) {
+        candidates[i].light.setEnabled(i < maxActivePoint);
+      }
+    }
+
     // Update moving Service Elevator
     this.updateElevator(dt);
 
@@ -2983,9 +3041,9 @@ export class CampusGameEngine {
       this.hemiLight.intensity += (targetHemi - this.hemiLight.intensity) * Math.min(1, dt * 2.5);
     }
 
-    // 2. Post-process radial chromatic aberration, creeping vignette & film grain
+    // 2. Post-process radial chromatic aberration, creeping vignette & film grain (skipped on Low preset)
     const p = this.sanityPipeline;
-    if (!p) return;
+    if (!p || this.settings.graphics === 'low') return;
 
     const abScale = this.settings.reducedJumpscare ? 0.45 : 1.0;
     const abBase = dread * dread * 38 * breathe;
@@ -3348,9 +3406,10 @@ export class CampusGameEngine {
       });
     }
 
-    // Throttled HUD callback (10Hz)
+    // Throttled HUD callback (~7Hz on low-end, 10Hz otherwise) to prevent React stutter
     this.hudEmitTimer += dt;
-    if (this.hudEmitTimer >= 0.1) {
+    const hudInterval = this.settings.graphics === 'low' ? 0.14 : 0.1;
+    if (this.hudEmitTimer >= hudInterval) {
       this.hudEmitTimer = 0;
       const interact = this.findNearestInteractable();
       const fps = this.fpsSamples.length

@@ -373,6 +373,7 @@ export function buildWardenRig(scene:Scene):WardenRig {
   };
   const wool=mat('soaked_wool','#34383a'),leather=mat('leather','#242729',0.05),skin=mat('ashen_skin','#8e8273',0.05,0.95);
   const bone=mat('bone','#b1a58e',0.06),bronze=mat('oxidized_bronze','#847350',0.74,0.64),voidMat=mat('cavities','#08090b');
+  const hair=mat('tangled_hair','#18131b',0.08,0.72);
   const eye=mat('ember','#ff682d',0.15,0.4);eye.emissiveColor=Color3.FromHexString('#c83f13');
   const pivot=(name:string,parent:TransformNode,x:number,y:number,z:number)=>{
     const n=new TransformNode('warden_'+name,scene);n.parent=parent;n.position.set(x,y,z);return n;
@@ -423,8 +424,13 @@ export function buildWardenRig(scene:Scene):WardenRig {
     const brow=ell('brow'+side,head,side*0.10,0.229,0.174,0.19,0.056,0.06,bone);brow.rotation.z=side*0.26;
     const cheek=ell('cheek'+side,head,side*0.135,0.041,0.168,0.10,0.16,0.10,skin);cheek.rotation.z=side*0.31;
   }
-  const cap=cyl('cap',head,0,0.35,-0.005,0.32,0.54,0.18,leather);
-  const brim=cyl('cap_brim',cap,0,-0.08,0.1,0.63,0.63,0.035,wool);brim.scaling.z=0.76;
+  const hood=cyl('hood_peak',head,0,0.37,-0.09,0.07,0.52,0.50,wool);hood.rotation.x=-0.24;
+  for(const side of [-1,1]){
+    const flap=ell('hood_fold'+side,head,side*0.20,0.11,0.025,0.115,0.60,0.29,wool);flap.rotation.z=side*0.13;
+    for(let i=0;i<5;i++){
+      const strand=cyl('hair_strand'+side+i,head,side*(0.15+i*0.019),-0.12-i*0.038,0.145-i*0.012,0.028,0.009,0.44+i*0.039,hair);strand.rotation.z=side*(0.1+i*0.04);
+    }
+  }
   const arms=[-1,1].map(side=>{
     const shoulder=pivot('shoulder_joint'+side,torso,side*0.41,0.70,0);
     shoulder.rotation.z=side*0.14;

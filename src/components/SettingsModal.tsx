@@ -9,10 +9,10 @@ interface SettingsModalProps {
 }
 
 const PRESETS: Array<{ id: GraphicsPreset; label: string; desc: string }> = [
-  { id: 'low', label: 'Low', desc: 'Reduced resolution, minimal particles, lightweight rendering' },
-  { id: 'medium', label: 'Medium', desc: 'Balanced textures, moderate rain and dust' },
-  { id: 'high', label: 'High', desc: 'Full resolution, dynamic lighting, detailed PBR materials' },
-  { id: 'ultra', label: 'Ultra', desc: 'Supersampled clarity, highest particle density & effects' },
+  { id: 'low', label: 'Low', desc: 'Best FPS for low-end & mobile devices (no post-FX, reduced res, 4 lights)' },
+  { id: 'medium', label: 'Medium', desc: 'Balanced sharpness & effects for mid-range phones and laptops' },
+  { id: 'high', label: 'High', desc: 'Full resolution, chromatic aberration, bump maps & richer rain' },
+  { id: 'ultra', label: 'Ultra', desc: 'Supersampled clarity, highest light & particle budget' },
 ];
 
 export function SettingsModal({ settings, rendererType, onChange, onClose }: SettingsModalProps) {
@@ -21,7 +21,7 @@ export function SettingsModal({ settings, rendererType, onChange, onClose }: Set
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-6">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3 sm:p-6">
       <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-[#111318] border border-white/10 shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
           <div>
@@ -179,6 +179,10 @@ export function SettingsModal({ settings, rendererType, onChange, onClose }: Set
               <label className="flex items-center gap-2.5 cursor-pointer">
                 <input type="checkbox" checked={settings.vibration} onChange={(e) => update('vibration', e.target.checked)} className="accent-red-600" />
                 Mobile Vibration Feedback
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer">
+                <input type="checkbox" checked={settings.adaptiveQuality} onChange={(e) => update('adaptiveQuality', e.target.checked)} className="accent-red-600" />
+                Adaptive Resolution (Auto FPS)
               </label>
             </div>
           </div>

@@ -22,7 +22,7 @@ export function CampusMapModal({playerPos,powerRestored,exitUnlocked,onClose}:Ca
       <div className="flex gap-2 mt-3">{FLOORS.map(f=><button key={f.index} onClick={()=>setFloor(f.index)} className={'flex-1 border p-2 text-xs '+(floor===f.index?'bg-teal-900 border-teal-400 text-white':'border-white/10 text-stone-300')}>{f.label}{playerFloor===f.index?' · You':''}</button>)}</div>
       <div className="mt-3 bg-[#07080b] border border-white/10 overflow-hidden">
         <svg viewBox={floor===0?'0 0 660 560':'205 335 250 215'} className="w-full max-h-[58vh]">
-          {floor===0?CAMPUS_ZONES.filter(z=>z.floorY===0).map(z=>room(z.id,z.name.replace('Electrical Engineering Laboratory','EE Lab').replace('Main University Entrance','Entrance'),z.x-z.w/2,z.x+z.w/2,z.z-z.d/2,z.z+z.d/2,z.outdoor?'#131b26':'#181c24')):<>
+          {floor===0?CAMPUS_ZONES.filter(z=>z.floorY===0).map(z=>room(z.id,({courtyard:'Courtyard',entrance:'Entrance',admin:'Admin',security:'Security',restrooms:'Restrooms',hall_west:'W. Hall',hall_east:'E. Hall',eng_classroom:'Eng. Room',ee_lab:'EE Lab',computer_lab:'Comp. Lab',faculty:'Faculty',clinic:'Clinic',library:'Library',canteen:'Canteen',storage:'Storage',hidden_passage:'Passage',emergency_exit:'EXIT'} as Record<string,string>)[z.id]??z.name,z.x-z.w/2,z.x+z.w/2,z.z-z.d/2,z.z+z.d/2,z.outdoor?'#131b26':'#181c24')):<>
             {room('hall','',BUILDING_BOUNDS.minX,BUILDING_BOUNDS.maxX,BUILDING_BOUNDS.minZ,BUILDING_BOUNDS.maxZ,'#19252c')}
             {UPPER_ROOMS.filter(r=>r.floor===floor).map(r=>room(r.id,r.name,r.minX,r.maxX,r.minZ,r.maxZ))}
           </>}
