@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {tsImport} from 'tsx/esm/api';
-import {CAMPUS_DOORS,WORLD_ITEMS,STATION_POSITIONS} from '../src/game/campusLayout.ts';
+import {CAMPUS_ZONES,CAMPUS_DOORS,WORLD_ITEMS,STATION_POSITIONS} from '../src/game/campusLayout.ts';
 import {sites,EAST,NORTH} from '../src/game/grounds.ts';
 import {FLOORS} from '../src/game/buildingLayout.ts';
 import {CAMERA_FEEDS} from '../src/game/surveillance.ts';
@@ -51,6 +51,26 @@ test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and
     for(let i=0;i<6;i++)game.update(.05);
     assert.ok(Math.hypot(game.pos.x-x,game.pos.z-z)<.1,'blocked '+game.pos.asArray()+' going to '+[x,z]);
   };
+  await t.test('every mapped ground room and outlying building connects to spawn through open doorways',()=>{
+    for(const d of game.doors.values()){d.open=true;d.pivot.rotation.y=d.targetAngle+=Math.PI*.48;}
+    const W=265,H=217,seen=new Uint8Array(W*H),queue=[73*W+132];
+    seen[queue[0]]=1;
+    for(let i=0;i<queue.length;i++){
+      for(const n of [1,-1,W,-W]){
+        const k=queue[i]+n;
+        if(k<0||k>=seen.length||seen[k])continue;
+        seen[k]=game.collidesAt(k%W/2-66,Math.floor(k/W)/2-54,.36,0)?2:1;
+        if(seen[k]===1)queue.push(k);
+      }
+    }
+    const disconnected=[];
+    for(const s of [...sites,...CAMPUS_ZONES.filter(s=>s.floorY===0)]){
+      const ok=queue.some(k=>Math.abs(k%W/2-66-s.x)<Math.min(s.w/2,s.id==="courtyard"?3:2)&&Math.abs(Math.floor(k/W)/2-54-s.z)<Math.min(s.d/2,2));
+      if(!ok)disconnected.push(s.id);
+    }
+    game.resetMatchState();
+    assert.deepEqual(disconnected,[]);
+  });
   await t.test('main entrance leads to University Walk and every annex has an accessible approach',()=>{
     game.pos.set(0,0,-17.5);
     walk(0,-26);walk(0,-42);walk(0,-26);walk(36,-26);walk(36,0);
@@ -163,6 +183,44 @@ test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and
     assert.ok(game.dronePosition.z>oldZ+.9);
     assert.deepEqual(game.pos.asArray(),[0,9.2,-14]);
     game.exitSurveillance();assert.equal(game.mobileInput.moveZ,0);
+  });
+  await t.test('Practice requires an issued pass in both directions and the instructor can lend a drone',()=>{
+    game.startSolo('normal','practice');
+    game.update(.05);
+    assert.equal(game.collidesAt(-22,-46,.36,0),true);
+    game.triggerInteract();
+    assert.equal(game.activeNote.person,'guard');
+    game.reply('scan');
+    assert.equal(game.gateTime,0);
+    game.reply('pass');
+    assert.ok(game.inventory.some(i=>i.type==='rfid'));
+    game.reply('scan');
+    walk(-22,-44);
+    assert.equal(game.collidesAt(-22,-46,.36,0),true);
+    game.triggerInteract();game.reply('scan');walk(-22,-49);
+    assert.equal(game.collidesAt(-22,-46,.36,0),true);
+    game.triggerInteract();game.reply('scan');
+    walk(-22,-37);
+    game.triggerInteract();assert.equal(game.activeNote.person,'student');
+    game.reply('directions');assert.match(game.activeNote.body,/Student Commons/);
+    game.closeOverlays();
+    walk(-22,-28);walk(0,-28);walk(0,-39);walk(-2,-39);
+    game.triggerInteract();assert.equal(game.activeNote.person,'instructor');
+    game.reply('drone');assert.ok(game.inventory.some(i=>i.type==='drone'));
+    game.closeOverlays();
+    game.startSolo('normal','practice');
+    assert.ok(!game.hasPass);
+  });
+  await t.test('drone clears perimeter and tower height but cannot pass through solid slabs',()=>{
+    game.startSolo('normal','explore');
+    game.pos.set(-35,0,-28);game.toggleDrone();
+    game.setMobileInput({moveX:-1,droneLift:1,sprint:true});
+    for(let i=0;i<150;i++)game.updateSurveillance(.1);
+    assert.ok(game.dronePosition.y>120&&game.dronePosition.x< -150);
+    assert.equal(game.droneCanOccupy({x:0,y:4.5,z:-14}),false);
+    assert.equal(game.droneCanOccupy({x:51,y:4.5,z:12}),false);
+    assert.equal(game.droneCanOccupy({x:5.8,y:122,z:-18.8}),true);
+    assert.deepEqual(game.pos.asArray(),[-35,0,-28]);game.exitSurveillance();
   });
   await t.test('practice blackout, flashlight, powered free exploration and survival reset',()=>{
     game.hemiLight=new HemisphericLight('test_hemi',Vector3.Up(),scene);

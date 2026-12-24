@@ -2,7 +2,7 @@ import { sites } from './grounds.ts';
 import { CAMPUS_ZONES } from './campusLayout.ts';
 import { FLOORS, UPPER_ROOMS } from './buildingLayout.ts';
 export const CCTV_CONSOLE={x:19.6,y:0,z:-15.1};
-export const DRONE_MAX_RANGE=22;
+
 export const DRONE_SECONDS=95;
 export const CAMERA_FEEDS=[
  ...CAMPUS_ZONES.filter(z=>z.floorY===0).map(z=>({id:z.id,name:z.name,floor:0,x:z.x-z.w/2+0.85,y:z.outdoor?5.4:Math.min(z.ceilingY-0.55,3.2),z:z.z-z.d/2+0.85,targetX:z.x,targetY:0.9,targetZ:z.z})),

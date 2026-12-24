@@ -1,3 +1,4 @@
+import { gate } from './campusPeople.ts';
 import { EAST,NORTH,sites } from './grounds.ts';
 import { CAMPUS_DOORS } from './campusLayout.ts';
 import type { WallOpening } from './buildingLayout.ts';
@@ -40,12 +41,15 @@ function groundPlan() {
       wall('boundary_x'+sign,'x',sign*NORTH,-EAST,EAST,[],'wallConcrete',3.6);
       wall('boundary_z'+sign,'z',sign*EAST,-NORTH,NORTH,[],'wallConcrete',3.6);
     }
+    // Enclose the visitor plaza on three sides against the south boundary.
+    wall('visitor_gate','x',gate.z,gate.x-6,gate.x+6,[arch(gate.x,gate.half*2),win(gate.x+3.05,2.15)],'wallConcrete');
+    for(const x of [gate.x-6,gate.x+6])wall('plaza_side'+x,'z',x,-NORTH,gate.z,[],'wallConcrete');
     for(const s of sites){
       if(s.court)continue;
       const a=s.x-s.w/2,b=s.x+s.w/2,c=s.z-s.d/2,d=s.z+s.d/2;
       const front=s.z>0?c:d;
       wall(s.id+'_front','x',front,a,b,[win(s.x-5),arch(s.x,3.6),win(s.x+5)]);
-      wall(s.id+'_rear','x',s.z>0?d:c,a,b,[win(s.x,4)]);
+      wall(s.id+'_rear','x',s.z>0?d:c,a,b,[win(s.x-5),arch(s.x,3.6),win(s.x+5)]);
       for(const x of [a,b])wall(s.id+'_end'+x,'z',x,c,d,[],'wallConcrete');
     }
     return walls;

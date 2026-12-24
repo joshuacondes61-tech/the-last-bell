@@ -771,7 +771,7 @@ function GameShell() {
               CAMPUS NIGHTMARE
             </p>
             <p className="text-sm text-stone-300/90 mt-4 leading-relaxed max-w-md">
-              {{survival:'Survive the blackout. Restore power and escape the hunters.',practice:'No monsters. Learn the campus, solve the circuit and escape during a blackout.',explore:'No monsters or mission timer. Explore all 24 floors with power, drone and scanner ready.'}[soloMode]}
+              {{survival:'Survive the blackout. Restore power and escape the hunters.',practice:'No monsters. Ask the guard for an RFID pass, meet Mika and borrow a drone from Prof. Santos.',explore:'No monsters or mission timer. Explore all 24 floors with power, drone and scanner ready.'}[soloMode]}
             </p>
 
             <nav className="mt-5 sm:mt-6 flex flex-col items-start gap-2">
@@ -1134,7 +1134,25 @@ function GameShell() {
           {hud.incapacitated && <div className="fixed top-1/3 left-1/2 -translate-x-1/2 z-20 px-4 py-2 bg-red-950/90 border border-red-500 text-red-100 text-sm pointer-events-none">Downed — wait for a teammate to revive you.</div>}
 
           {/* Readable Note Overlay */}
-          {hud.activeNote && (
+          {hud.activeNote && 'person' in hud.activeNote && (
+            <div className="fixed inset-0 z-50 flex items-end justify-center bg-gradient-to-t from-black/90 via-black/15 to-transparent p-3">
+              <section role="dialog" aria-label="Campus conversation" className="w-full max-w-xl max-h-[90dvh] overflow-auto touch-pan-y rounded-xl bg-[#0c141a]/95 border border-teal-200/30 p-3 sm:p-5 shadow-xl">
+                <div className="flex items-center justify-between gap-3">
+                  <h3 className="font-semibold text-sm text-teal-200">{hud.activeNote.title}</h3>
+                  <button onClick={()=>engineRef.current?.closeOverlays()} className="px-3 py-2 text-xs text-stone-300">End conversation ×</button>
+                </div>
+                {hud.activeNote.said&&<p className="ml-auto w-fit max-w-[90%] bg-teal-900 text-teal-50 rounded-lg rounded-br-none px-3 py-1.5 text-sm">{hud.activeNote.said}</p>}
+                <p aria-live="polite" className="max-w-[96%] my-2 text-sm text-stone-100 leading-relaxed">{hud.activeNote.body}</p>
+                <div className="grid gap-1.5">
+                  {hud.activeNote.choices.map((choice,i)=><button key={choice.id} onClick={()=>engineRef.current?.reply(choice.id)}
+                    className="text-left text-sm rounded-md px-3 py-2.5 border border-white/15 hover:bg-teal-800/50 active:bg-teal-800 bg-white/5">
+                    <span className="mr-3 font-mono text-teal-300">0{i+1}</span>{choice.label}
+                  </button>)}
+                </div>
+              </section>
+            </div>
+          )}
+          {hud.activeNote && !('person' in hud.activeNote) && (
             <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4">
               <div className="w-full max-h-[calc(100dvh-2rem)] overflow-y-auto touch-pan-y max-w-md bg-[#ebe3d0] text-stone-900 p-6 shadow-2xl space-y-4">
                 <h3 className="font-display text-xl font-bold">{hud.activeNote.title}</h3>
@@ -1310,6 +1328,7 @@ function GameShell() {
 
       {modal === 'map' && engineRef.current && (
         <CampusMapModal
+          practice={currentMode.current==='practice'}
           playerPos={engineRef.current.getPlayerMapPosition()}
           powerRestored={hud.powerRestored}
           exitUnlocked={hud.exitUnlocked}

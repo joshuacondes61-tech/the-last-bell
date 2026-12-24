@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advanceDroneFlight, findDroneLaunch, readFlightInput, DRONE_MIN_ALTITUDE, DRONE_MAX_ALTITUDE } from '../src/game/droneFlight.ts';
+import { advanceDroneFlight, findDroneLaunch, readFlightInput, DRONE_MIN_ALTITUDE } from '../src/game/droneFlight.ts';
 import { tsImport } from 'tsx/esm/api';
 import { FreeCamera, NullEngine, Scene, PBRMaterial, Vector3 } from '@babylonjs/core';
 
 const neutral={moveX:0,moveZ:0,droneLift:0,sprint:false};
 const start={x:0,y:1.4,z:0};
-const limits={origin:{x:0,y:0,z:0},floorY:0,maxRange:22,allowed:()=>true};
+const limits={allowed:()=>true};
 const step=(position,input,yaw=0,bounds=limits)=>advanceDroneFlight(position,yaw,input,0.1,bounds);
 
 test('WASD and touch inputs fly in the viewed direction without diagonal boost',()=>{
@@ -19,30 +19,30 @@ test('WASD and touch inputs fly in the viewed direction without diagonal boost',
   assert.ok(step(start,readFlightInput(new Set(),{...neutral,moveX:0.75})).position.x>0);
   assert.ok(step(start,readFlightInput(new Set(['KeyW','ShiftLeft']),neutral)).speed>step(start,forward).speed);
 });
-test('ascend, descend and altitude limits are real vertical motion',()=>{
+test('ascend, descend and keep flying above the tower and stop at ground',()=>{
   const up=readFlightInput(new Set(['Space']),neutral);
   const down=readFlightInput(new Set(['ControlLeft']),neutral);
   let result=step(start,up);assert.ok(result.position.y>start.y);
   assert.ok(step(result.position,down).position.y<result.position.y);
   assert.ok(step(start,readFlightInput(new Set(),{...neutral,droneLift:1})).position.y>start.y);
-  for(let i=0;i<30;i++)result=step(result.position,up);
-  assert.ok(result.position.y<=DRONE_MAX_ALTITUDE);assert.equal(result.status,'Altitude limit');
-  for(let i=0;i<30;i++)result=step(result.position,down);
-  assert.ok(result.position.y>=DRONE_MIN_ALTITUDE);assert.equal(result.status,'Altitude limit');
+  for(let i=0;i<400;i++)result=step(result.position,up);
+  assert.ok(result.position.y>120);assert.equal(result.status,'Flying');
+  for(let i=0;i<420;i++)result=step(result.position,down);
+  assert.ok(result.position.y>=DRONE_MIN_ALTITUDE);assert.equal(result.status,'Obstacle');
 });
 test('launch searches clear air, but never launches through a wall',()=>{
   const point=findDroneLaunch({x:0,y:0,z:0},0,0,p=>p.z<0.1&&p.x>0.3,()=>true);
   assert.ok(point&&point.x>0.3);
   assert.equal(findDroneLaunch({x:0,y:0,z:0},0,0,()=>true,()=>false),null);
 });
-test('thin walls cannot be tunneled, parallel motion slides, signal range is enforced',()=>{
+test('thin walls cannot be tunneled, parallel motion slides, no signal cutoff',()=>{
   const diagonal=readFlightInput(new Set(['KeyD','KeyW','ShiftLeft']),neutral);
   const wall={...limits,allowed:p=>!(p.x>=0.15&&p.x<=0.24)};
   const hit=advanceDroneFlight(start,0,diagonal,0.12,wall);
   assert.ok(hit.position.x<0.15);assert.ok(hit.position.z>0.2);assert.equal(hit.status,'Obstacle');
   let result={position:{x:21.85,y:1.4,z:0}};
-  for(let i=0;i<15;i++)result=step(result.position,readFlightInput(new Set(['KeyD']),neutral));
-  assert.ok(result.position.x<=22);assert.equal(result.status,'Signal limit');
+  for(let i=0;i<350;i++)result=step(result.position,readFlightInput(new Set(['KeyD']),neutral));
+  assert.ok(result.position.x>150);assert.equal(result.status,'Flying');
 });
 
 test('actual CampusGameEngine accepts flight keys on a focused HUD button, flies over desks, climbs, recalls and retains player pose',async()=>{

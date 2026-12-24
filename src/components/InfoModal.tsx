@@ -55,7 +55,8 @@ export function InfoModal({ mode, onClose }: InfoModalProps) {
             </div>
             <div>
               <h3 className="text-stone-100 font-medium mb-1">Exploration & Reconnaissance</h3>
-              <p>Explore 24 levels by elevator or west stairs. After restoring power, inspect live cameras at the Security Office console. Collect the drone in Computer Lab and scanner in EE Lab. Drone flight consumes charge and leaves your body vulnerable.</p>
+              <p>Explore 24 levels by elevator or west stairs. After restoring power, inspect live cameras at the Security Office console. Collect the drone in Computer Lab and scanner in EE Lab. Fly outdoors for unrestricted range and altitude. Boost also speeds up climbs. Only Survival and co-op use drone charge.</p>
+              <p className="mt-2">Practice starts at the south gate. Interact with the guard (G), request an RFID pass and tap it on entry and exit. Talk to Mika (S) and Prof. Santos (I) to get directions and borrow a drone. The emergency exit has its own key.</p>
             </div><div>
               <h3 className="text-stone-100 font-medium mb-1">Surviving the hunters</h3>
               <p>

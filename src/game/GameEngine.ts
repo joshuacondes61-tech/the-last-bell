@@ -1,3 +1,4 @@
+import {answers,dialogue,gate,people,type Conversation,type Person,type Reply} from './campusPeople';
 import { EAST,NORTH,sites,walks } from './grounds';
 import { GROUND_WALLS } from './groundPlan';
 import { createHunters, stepHunters } from './hunters';
@@ -43,7 +44,7 @@ import { atEmergencyExit, canRestorePower, canUnlockExit, isNearGroundInteractio
 import { advanceDroneFlight, findDroneLaunch, readFlightInput, DRONE_RADIUS, DRONE_HALF_HEIGHT, type DronePoint, type FlightResult } from './droneFlight';
 import { isMobileDevice, renderScale } from './performanceProfile';
 import { batchStaticArchitecture } from './staticBatch';
-import { CAMERA_FEEDS, CCTV_CONSOLE, DRONE_MAX_RANGE, DRONE_SECONDS } from './surveillance';
+import { CAMERA_FEEDS, CCTV_CONSOLE, DRONE_SECONDS } from './surveillance';
 import { HorrorAudioEngine } from './audioEngine';
 import { buildSurvivorRig, buildWardenRig, type HumanoidRig, type WardenRig } from './characterBuilder';
 import { buildCampusMaterials, type CampusMaterialLibrary } from './pbrTextures';
@@ -240,7 +241,13 @@ export class CampusGameEngine {
   private powerRestored = false;
   private securityUnlocked = false;
   private exitUnlocked = false;
-  private activeNote: { title: string; body: string } | null = null;
+  private activeNote: {title:string;body:string}|Conversation|null=null;
+  private residents=new Map<Person,HumanoidRig>();
+  private barrier?:Mesh;
+  private reader?:PBRMaterial;
+  private gateTime=0;
+  private gateSide=0;
+  private get hasPass(){return this.inventory.some(i=>i.type==='rfid');}
   private circuitPuzzleOpen = false;
   private elapsedSec = 0;
 
@@ -843,6 +850,10 @@ export class CampusGameEngine {
     drone.setEnabled(false);
   }
   private closeSurveillance():void {
+    if(this.surveillance==='drone'&&this.camera){
+      this.camera.maxZ=this.liteMode()?(this.emergencyQuality?25:34):82;
+      if(this.scene)this.scene.fogDensity=this.liteMode() ? .049 : .028;
+    }
     this.surveillance=null;this.syncAudioState();if(this.camera)this.camera.minZ=0.22;if(this.surveillanceLight){this.surveillanceLight.intensity=0;this.surveillanceLight.setEnabled(false);}this.flashlight?.setEnabled(true);this.droneVisual?.setEnabled(false);this.clearInput();
   }
   public exitSurveillance():void {this.closeSurveillance();this.focusViewport();}
@@ -852,9 +863,23 @@ export class CampusGameEngine {
   }
   private droneCanOccupy(p:DronePoint):boolean {
     // The quadcopter has its own short collision profile, not the player's body.
-    if(Math.abs(p.x)>EAST-.35||Math.abs(p.z)>NORTH-.35)return false;
-    if(p.x>SHAFT_BOUNDS.minX-DRONE_RADIUS&&p.x<SHAFT_BOUNDS.maxX+DRONE_RADIUS&&p.z>SHAFT_BOUNDS.minZ-DRONE_RADIUS&&p.z<SHAFT_BOUNDS.maxZ+DRONE_RADIUS)return false;
-    if(this.droneFloorY>0 && Math.abs(this.getFloorHeightAt(p.x,p.z,this.droneFloorY)-this.droneFloorY)>.02)return false;
+    const top=FLOORS.length*FLOOR_HEIGHT;
+    const overlaps=(x:number,z:number,w:number,d:number)=>Math.abs(p.x-x)<w/2+DRONE_RADIUS&&Math.abs(p.z-z)<d/2+DRONE_RADIUS;
+    const slab=(y:number,h:number)=>p.y>=y-DRONE_HALF_HEIGHT&&p.y<=y+h+DRONE_HALF_HEIGHT;
+    if(p.y<top+DRONE_HALF_HEIGHT&&overlaps(LIFT.centerX,LIFT.centerZ,LIFT.width,LIFT.depth))return false;
+    if(overlaps(0,-17.5,60,13)){
+      const deck=Math.round(p.y/FLOOR_HEIGHT);
+      if(deck>=1&&deck<=FLOORS.length&&slab(deck*FLOOR_HEIGHT-.24,.24))return false;
+    }
+    if(p.y<7){
+      for(const z of CAMPUS_ZONES){
+        if(z.floorY===0&&!z.outdoor&&slab(z.ceilingY,.2)&&overlaps(z.x,z.z,z.w,z.d))return false;
+      }
+      for(const s of sites){
+        if(s.id!=='sports'&&slab((s.court?6.1:4.5)-.11,.22)&&overlaps(s.x,s.z,s.w+.65,s.d+.65))return false;
+      }
+    }
+    if(Math.abs(p.x)<32&&p.z>-26&&p.z<0&&p.y<top+1)this.ensureLevels(closestFloor(p.y-1.5));
     return !this.collidesAt(p.x,p.z,DRONE_RADIUS,p.y-DRONE_HALF_HEIGHT,DRONE_HALF_HEIGHT*2,0);
   }
   private focusViewport():void {
@@ -906,19 +931,22 @@ export class CampusGameEngine {
       // Place the feed beyond the camera housing and glowing lens.
       eye.addInPlace(target.subtract(eye).normalize().scale(0.31));
     }else{
-      if(this.mode!=='explore')this.droneCharge=Math.max(0,this.droneCharge-dt);
+      if(this.mode==='survival')this.droneCharge=Math.max(0,this.droneCharge-dt);
       if(this.droneCharge===0){this.closeSurveillance();this.callbacks.onEventToast('Drone battery depleted.');return;}
       if(!this.inputBlocked){
         const turn=(Number(this.keys.has('KeyL'))-Number(this.keys.has('KeyJ')))*dt*1.8;
         const tilt=(Number(this.keys.has('KeyK'))-Number(this.keys.has('KeyI')))*dt*1.3;
-        this.droneYaw+=turn;this.dronePitch=Math.max(-1.1,Math.min(1.1,this.dronePitch+tilt));
+        this.droneYaw+=turn;this.dronePitch=Math.max(-1.54,Math.min(1.54,this.dronePitch+tilt));
         const result=advanceDroneFlight(this.dronePosition,this.droneYaw,readFlightInput(this.keys,this.mobileInput),dt,{
-          origin:this.droneOrigin,floorY:this.droneFloorY,maxRange:DRONE_MAX_RANGE,allowed:p=>this.droneCanOccupy(p)
+          allowed:p=>this.droneCanOccupy(p)
         });
         this.dronePosition.set(result.position.x,result.position.y,result.position.z);
         this.droneSpeed=result.speed;this.droneStatus=result.status;
       }
       const p=this.dronePosition;
+      const distance=Math.hypot(p.x,p.y,p.z);
+      this.camera.maxZ=Math.max(150,distance+130);
+      if(this.scene)this.scene.fogDensity=Math.min(this.scene.fogDensity,1.3/(distance+45));
       const dir=new Vector3(Math.sin(this.droneYaw)*Math.cos(this.dronePitch),-Math.sin(this.dronePitch),Math.cos(this.droneYaw)*Math.cos(this.dronePitch));
       // Hide the locally piloted body from its own nose camera to eliminate prop clipping.
       eye=p.clone();target=eye.add(dir);
@@ -1121,6 +1149,20 @@ export class CampusGameEngine {
         mat.emissiveColor=Color3.White().scale(.6);
         mat.albedoColor=Color3.Black();sign.material=mat;sign.freezeWorldMatrix();
       }
+    }
+    this.barrier=MeshBuilder.CreateBox('rfid_barrier',{width:gate.half*2,height:3.18,depth:.15},scene);
+    this.barrier.position.set(gate.x,1.59,gate.z);
+    this.barrier.material=m.doorMetal;
+    this.reader=new PBRMaterial('reader_led',scene);
+    this.reader.emissiveColor=Color3.FromHexString('#ff7733');
+    for(const side of [-1,1]){
+      this.addWallBox(scene,'rfid_reader',gate.x+1.84,1.3,gate.z+side*.24,.32,.45,.2,this.reader,false);
+      const placard=MeshBuilder.CreatePlane('gate_label',{width:3.9,height:.84},scene);
+      placard.position.set(gate.x,3.79,gate.z+side*.18);
+      placard.rotation.y=side<0?0:Math.PI;
+      const mat=new PBRMaterial('gate_label_'+side,scene);
+      mat.emissiveTexture=this.createSignTexture(scene,'rfid_'+side,side<0?'CAMPUS ENTRY':'CAMPUS EXIT','RFID   /   SECURITY','#0b2431','#74e8da');
+      mat.emissiveColor=Color3.White();mat.albedoColor=Color3.Black();placard.material=mat;
     }
     // Columns keep the open courtyard circulation readable.
     for(const pz of [-8,0,8])for(const x of [-11,11])this.addWallBox(scene,'arcade_column_'+x+'_'+pz,x,2,pz,0.55,4,0.55,m.wallConcrete);
@@ -1511,14 +1553,30 @@ export class CampusGameEngine {
       const box=mesh.getBoundingInfo().boundingBox;
       if(box.extendSizeWorld.y<FLOOR_HEIGHT)this.meshLevels.set(mesh,Math.floor((box.centerWorld.y+.25)/FLOOR_HEIGHT));
     }
+    // In aerial views retain ground features and render a simple shell for distant storeys.
+    const shells:Mesh[]=[];
+    for(const f of FLOORS.slice(1)){
+      const shell=MeshBuilder.CreateBox('far_storey_'+f.index,{width:59.98,height:FLOOR_HEIGHT-.08,depth:12.98},scene);
+      shell.position.set(0,f.y+FLOOR_HEIGHT/2,-17.5);
+      shell.material=this.materials!.wallConcrete;
+      shell.freezeWorldMatrix();shell.setEnabled(false);
+      shells.push(shell);
+    }
+    let aerial=false;
     let last=-99,cache={data:[] as Scene['meshes'],length:0};
     const invalidate=()=>{last=-99;};
     scene.onNewMeshAddedObservable.add(invalidate);
     scene.onMeshRemovedObservable.add(invalidate);
     scene.getActiveMeshCandidates=()=>{
       const level=closestFloor((this.camera?.position.y??0)-1.55);
-      if(level!==last){
-        const data=scene.meshes.filter(mesh=>Math.abs((this.meshLevels.get(mesh)??level)-level)<=1);
+      const flying=this.surveillance==='drone';
+      if(level!==last||aerial!==flying){
+        aerial=flying;
+        for(const [i,shell] of shells.entries())shell.setEnabled(flying&&(!this.builtLevels.has(i+1)||Math.abs(i+1-level)>1));
+        const data=scene.meshes.filter(mesh=>{
+          const index=this.meshLevels.get(mesh)??level;
+          return (flying&&index<=1)||Math.abs(index-level)<=1;
+        });
         cache={data,length:data.length};
         last=level;
       }
@@ -2301,7 +2359,7 @@ export class CampusGameEngine {
       for(const d of this.doors.values())d.locked=false;
       for(const item of WORLD_ITEMS.filter(i=>i.type==='drone'||i.type==='scanner'))this.collectItem(item);
     }
-    this.callbacks.onEventToast(mode==='explore'?'Free Explore · Power on · Tools ready':mode==='practice'?'Practice · No monsters · Restore power':'Blackout · Find cards and fuses');
+    this.callbacks.onEventToast(mode==='explore'?'Free Explore · Power on · Tools ready':mode==='practice'?'Practice · Talk to the guard and tap your pass':'Blackout · Find cards and fuses');
   }
 
   public startMultiplayer(
@@ -2402,6 +2460,9 @@ export class CampusGameEngine {
   private resetMatchState(): void {
     this.audio.resetCampus();
     this.lastBlackout=null;
+    this.gateTime=0;
+    this.barrier?.setEnabled(true);
+    for(const rig of this.residents.values())rig.root.setEnabled(false);
     this.closeSurveillance();
     this.droneCharge=DRONE_SECONDS;this.cameraIndex=0;this.scanCooldown=0;
     this.clearInput();
@@ -2414,7 +2475,8 @@ export class CampusGameEngine {
     this.monsterYaw = 0;
     this.hudEmitTimer = 0.1;
     this.audio.setPowerHum(false);
-    this.pos.set(STATION_POSITIONS.playerSpawn.x, 0, STATION_POSITIONS.playerSpawn.z);
+    if(this.mode==='practice')this.pos.set(gate.x,0,gate.z-3);
+    else this.pos.set(STATION_POSITIONS.playerSpawn.x, 0, STATION_POSITIONS.playerSpawn.z);
     this.velY = 0;
     this.yaw = 0;
     this.pitch = 0;
@@ -2650,7 +2712,7 @@ export class CampusGameEngine {
     if (document.pointerLockElement !== this.canvas) return;
     const sens = 0.0022 * this.settings.mouseSensitivity;
     if(this.surveillance==='cctv')return;
-    if(this.surveillance==='drone'){this.droneYaw+=e.movementX*sens;this.dronePitch=Math.max(-1.1,Math.min(1.1,this.dronePitch+e.movementY*sens));return;}
+    if(this.surveillance==='drone'){this.droneYaw+=e.movementX*sens;this.dronePitch=Math.max(-1.54,Math.min(1.54,this.dronePitch+e.movementY*sens));return;}
     this.yaw += e.movementX * sens;
     this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch + e.movementY * sens));
   };
@@ -2699,6 +2761,75 @@ export class CampusGameEngine {
       !this.segmentIntersectsCollider(this.pos.x,this.pos.z,target.x,target.z,1.25);
   }
 
+  private nearbyPerson():Person|undefined{
+    if(Math.abs(this.pos.y)>1.2||this.surveillance||this.hidingSpotId)return;
+    if(Math.abs(this.pos.x-gate.x)<2.9&&Math.abs(this.pos.z-gate.z)<3.6)return 'guard';
+    if(this.mode!=='practice')return;
+    return people.find(p=>p.id!=='guard'&&Math.hypot(this.pos.x-p.x,this.pos.z-p.z)<2.6
+      &&!this.segmentIntersectsCollider(this.pos.x,this.pos.z,p.x,p.z,1.2))?.id;
+  }
+  private talk(person:Person){
+    this.clearInput();
+    if(typeof document!=='undefined'&&document.pointerLockElement===this.canvas)document.exitPointerLock?.();
+    this.activeNote=dialogue(person,this.hasPass,this.pos.z<gate.z,this.inventory.some(i=>i.type==='drone'));
+  }
+  public reply(id:Reply){
+    const chat=this.activeNote;
+    if(!this.active||this.paused||this.incapacitated||!chat||!('person' in chat)||this.nearbyPerson()!==chat.person)return;
+    const choice=chat.choices.find(c=>c.id===id);
+    if(!choice)return;
+    if(id==='more'){this.talk(chat.person);return;}
+    if(id==='scan'&&chat.person==='guard'&&this.hasPass){
+      this.gateTime=6;
+      this.gateSide=Math.sign(this.pos.z-gate.z);
+      this.closeOverlays();
+      this.audio.playClick();
+      this.callbacks.onEventToast(this.gateSide<0?'RFID accepted · Welcome to campus':'RFID accepted · Exit to plaza');
+      return;
+    }
+    let body:string;
+    if(id==='pass'&&chat.person==='guard'&&!this.hasPass){
+      this.inventory.push({id:'visitor_pass',type:'rfid',name:'Campus RFID Pass',count:1,description:'Tap at the south security gate to enter or leave.'});
+      this.audio.playPickup();
+      this.activeNote={...dialogue('guard',true,this.pos.z<gate.z,false),said:choice.label,body:'Here you go. Tap your new pass now. Keep it for the return trip.'};
+      return;
+    }
+    if(id==='drone'&&chat.person==='instructor'&&this.mode==='practice'){
+      this.collectItem(WORLD_ITEMS.find(i=>i.id==='item_drone')!);
+      body='It’s yours for this exercise. Step outside through either doorway before climbing. The roof is solid.';
+    }else if(id==='advice'||id==='directions'){
+      const lines:Partial<Record<Reply,string>>=answers[chat.person];
+      body=lines[id]??'See you around.';
+    }else return;
+    this.activeNote={...chat,said:choice.label,body,choices:[{id:'more',label:'Ask another question'}]};
+  }
+  private updateCampusPeople(dt:number){
+    const dx=this.pos.x-gate.x,dz=this.pos.z-gate.z;
+    if(this.gateTime>0){
+      this.gateTime=Math.max(0,this.gateTime-dt);
+      if(this.gateSide*dz<-.85)this.gateTime=0;
+      if(Math.abs(dx)<gate.half+.5&&Math.abs(dz)<.8)this.gateTime=Math.max(this.gateTime,.3);
+    }
+    this.barrier?.setEnabled(!this.gateTime);
+    if(this.reader)this.reader.emissiveColor.set(this.gateTime ? .03 : 1,this.gateTime?1:.25,.12);
+    if(!this.scene||!this.camera)return;
+    for(const person of people){
+      let rig=this.residents.get(person.id);
+      const visible=this.active&&(person.id==='guard'||this.mode==='practice')&&
+        Math.hypot(this.camera.position.x-person.x,this.camera.position.z-person.z,this.camera.position.y)<25;
+      if(!visible){if(rig?.root.isEnabled())rig.root.setEnabled(false);continue;}
+      if(!rig){
+        rig=buildSurvivorRig(this.scene,person.id,person.appearance);
+        rig.root.position.set(person.x,0,person.z);
+        this.residents.set(person.id,rig);
+      }
+      if(!rig.root.isEnabled())rig.root.setEnabled(true);
+      rig.root.rotation.y=Math.atan2(this.pos.x-person.x,this.pos.z-person.z);
+      rig.animate(dt,{moving:false,sprinting:false,crouching:false,incapacitated:false,flashlightOn:false});
+      if(this.activeNote&&'person' in this.activeNote&&this.activeNote.person===person.id)
+        rig.rightArmPivot.rotation.x=-.75+.18*Math.sin(performance.now()*.005);
+    }
+  }
   private findNearestInteractable(): { prompt: string; action: () => void } | null {
     if (this.escaped || this.incapacitated) return null;
     if (this.hidingSpotId) {
@@ -2715,6 +2846,11 @@ export class CampusGameEngine {
 
     if(this.surveillance==='cctv')return {prompt:'[E] Next camera · [R] Exit CCTV',action:()=>this.selectCamera(this.cameraIndex+1)};
     if(this.surveillance==='drone')return null;
+    const person=this.nearbyPerson();
+    if(person&&!this.gateTime){
+      const name=people.find(p=>p.id===person)!.name;
+      return {prompt:'[E] '+(person==='guard'?'Guard · RFID pass':'Talk to '+name),action:()=>this.talk(person)};
+    }
     if(this.isPlayerInElevatorCab()){
       return {prompt:this.lift.phase==='idle'?'[E] Next floor · Select destination': 'Lift '+this.lift.phase+' · '+FLOORS[this.lift.target].label,action:()=>this.selectElevatorFloor(((this.lift.floor+1)%FLOORS.length) as FloorIndex)};
     }
@@ -3029,6 +3165,8 @@ export class CampusGameEngine {
   }
 
   private collidesAt(nx: number, nz: number, radius = 0.36, footY = this.pos.y, height=1.65, bottomClearance=0.18): boolean {
+    if(!this.gateTime&&footY<3.2&&Math.abs(nx-gate.x)<gate.half+radius&&Math.abs(nz-gate.z)<radius+.08)return true;
+    if(footY<1.8&&people.some(p=>(p.id==='guard'||this.mode==='practice')&&(nx-p.x)**2+(nz-p.z)**2<(radius+.22)**2))return true;
     for (const c of this.nearbyColliders(nx,nz,radius)) {
       // Respect vertical elevation so ground walls don't block 2F terrace & upper railings don't block ground
       if (footY + height < c.minY || footY + bottomClearance > c.maxY) continue;
@@ -3363,8 +3501,9 @@ export class CampusGameEngine {
   private update(dt: number): void {
     if(this.active){
       const level=this.surveillance==='cctv'?CAMERA_FEEDS[this.cameraIndex].floor:closestFloor(this.pos.y);
-      if(!this.liftLockedIn()||this.surveillance)this.ensureLevels(level);
+      if(this.surveillance!=='drone'&&(!this.liftLockedIn()||this.surveillance))this.ensureLevels(level);
     }
+    this.updateCampusPeople(dt);
     this.updateAtmosphere(dt);
 
     // Track real FPS
@@ -3396,7 +3535,7 @@ export class CampusGameEngine {
     // Touch look delta
     if (this.mobileInput.lookDeltaX !== 0 || this.mobileInput.lookDeltaY !== 0) {
       const tSens = 0.0042 * this.settings.touchSensitivity;
-      if(this.surveillance==='drone'){this.droneYaw+=this.mobileInput.lookDeltaX*tSens;this.dronePitch=Math.max(-1.1,Math.min(1.1,this.dronePitch+this.mobileInput.lookDeltaY*tSens));}
+      if(this.surveillance==='drone'){this.droneYaw+=this.mobileInput.lookDeltaX*tSens;this.dronePitch=Math.max(-1.54,Math.min(1.54,this.dronePitch+this.mobileInput.lookDeltaY*tSens));}
       else if(!this.surveillance){this.yaw += this.mobileInput.lookDeltaX * tSens;this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch + this.mobileInput.lookDeltaY * tSens));}
       this.mobileInput.lookDeltaX = 0;
       this.mobileInput.lookDeltaY = 0;
@@ -3725,7 +3864,7 @@ export class CampusGameEngine {
         incapacitated: this.incapacitated,
         lift: {floor:this.lift.floor,target:this.lift.target,phase:this.lift.phase,aboard:this.isPlayerInElevatorCab()},
         floor:closestFloor(this.pos.y),
-        surveillance:this.surveillance?{mode:this.surveillance,cameraIndex:this.cameraIndex,droneBattery:Math.round(this.droneCharge/DRONE_SECONDS*100),droneDistance:Math.round(Math.hypot(this.dronePosition.x-this.droneOrigin.x,this.dronePosition.z-this.droneOrigin.z)),droneAltitude:Math.round((this.dronePosition.y-this.droneFloorY)*10)/10,droneSpeed:Math.round(this.droneSpeed*10)/10,droneStatus:this.droneStatus,droneLightOn:this.droneLightOn}:undefined,
+        surveillance:this.surveillance?{mode:this.surveillance,cameraIndex:this.cameraIndex,droneBattery:Math.round(this.droneCharge/DRONE_SECONDS*100),droneDistance:Math.round(Math.hypot(this.dronePosition.x-this.droneOrigin.x,this.dronePosition.z-this.droneOrigin.z)),droneAltitude:Math.round((this.dronePosition.y)*10)/10,droneSpeed:Math.round(this.droneSpeed*10)/10,droneStatus:this.droneStatus,droneLightOn:this.droneLightOn}:undefined,
         droneBattery:Math.round(this.droneCharge/DRONE_SECONDS*100),
         scanSeconds:Math.ceil(this.scanCooldown),
         currentZone: resolveZoneName(this.pos.x, this.pos.y, this.pos.z),
@@ -3772,6 +3911,8 @@ export class CampusGameEngine {
     this.canvas.removeEventListener('pointerdown',this.beginDrag);
     this.canvas.removeEventListener('pointermove',this.dragLook);
     this.canvas.removeEventListener('lostpointercapture',this.endDrag);
+    this.residents.forEach(rig=>rig.dispose());
+    this.residents.clear();
     this.audio.dispose();
     this.selfRig?.dispose();
     this.wardenRig?.dispose();
