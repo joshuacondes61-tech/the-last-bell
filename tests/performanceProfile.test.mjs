@@ -13,6 +13,7 @@ test('phone render targets are independent of DPR and bounded at performance and
     assert.ok(w*h/(emergency*emergency)<=85001);
     assert.ok(Math.max(w,h)/emergency<=480.01);
   }
+  assert.ok(renderScale(844,390,'low',true)<2);
   assert.equal(renderScale(1920,1080,'high',false),1);
 });
 test('static batches preserve geometry world bounds and do not merge dynamic or transparent details',async()=>{

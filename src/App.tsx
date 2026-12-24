@@ -1,3 +1,4 @@
+import { RetroScreen } from './components/RetroScreen';
 import { isMobileDevice } from './game/performanceProfile';
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
@@ -607,6 +608,7 @@ function GameShell() {
       {/* Live 3D Campus Viewport (always mounted behind menus and during play) */}
       <canvas ref={canvasRef} tabIndex={-1} className="w-full h-full block outline-none touch-none" />
 
+      {settings.retroScreen && phase==='playing' && <RetroScreen still={settings.reducedMotion||settings.reducedFlashing}/>}
       {/* Subtle atmospheric vignette & low-sanity creeping shadows */}
       <div
         className="pointer-events-none fixed inset-0 transition-opacity duration-300"

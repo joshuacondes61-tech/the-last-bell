@@ -1,3 +1,4 @@
+import { EAST,NORTH,sites } from './grounds.ts';
 import { CAMPUS_DOORS } from './campusLayout.ts';
 import type { WallOpening } from './buildingLayout.ts';
 
@@ -16,8 +17,8 @@ function groundPlan() {
     const wall=(id:string,axis:'x'|'z',fixed:number,a:number,b:number,openings:WallOpening[]=[],mat:WallMaterial='wallHall',h=4.4)=>walls.push({id,axis,fixed,a,b,openings,mat,h});
     wall('wall_outer_west','z',-31.2,-21.4,23.2,[win(-16),win(-6),win(6),win(17)],'wallConcrete');
     wall('wall_outer_east','z',31.2,-21.4,23.2,[win(-6),win(5),win(15)],'wallConcrete');
-    wall('wall_outer_south','x',-21.2,-31.4,31.4,[win(-25),win(-15),win(-4),win(4),win(16),win(26)],'wallConcrete');
-    wall('wall_outer_north','x',23,-31.4,31.4,[win(-24),win(-10,2.6),door('door_emergency_exit'),win(9,2.6),win(24)],'wallConcrete');
+    wall('wall_outer_south','x',-21.2,-31.4,31.4,[win(-25),win(-15),win(-4),arch(0,4),win(4),win(16),win(26)],'wallConcrete');
+    wall('wall_outer_north','x',23,-31.4,31.4,[win(-24),arch(-14,3.6),win(-10,2.6),door('door_emergency_exit'),win(9,2.6),arch(14,3.6),win(24)],'wallConcrete');
     wall('exit_alc_left','z',-5.2,23,31.2,[],'wallConcrete');
     wall('exit_alc_right','z',5.2,23,31.2,[],'wallConcrete');
     wall('exit_alc_back','x',31,-5.4,5.4,[],'wallConcrete');
@@ -35,6 +36,18 @@ function groundPlan() {
     wall('cross_comp_fac','x',-0.5,17,31.2,[],'wallLab');
     wall('cross_fac_clinic','x',10,18,31.2,[],'wallHall');
     wall('north_court_arcade','x',11,-17,17,[arch(-10,3.8),arch(0,4.2),arch(10,3.8)],'wallHall',3.8);
+    for(const sign of [-1,1]){
+      wall('boundary_x'+sign,'x',sign*NORTH,-EAST,EAST,[],'wallConcrete',3.6);
+      wall('boundary_z'+sign,'z',sign*EAST,-NORTH,NORTH,[],'wallConcrete',3.6);
+    }
+    for(const s of sites){
+      if(s.court)continue;
+      const a=s.x-s.w/2,b=s.x+s.w/2,c=s.z-s.d/2,d=s.z+s.d/2;
+      const front=s.z>0?c:d;
+      wall(s.id+'_front','x',front,a,b,[win(s.x-5),arch(s.x,3.6),win(s.x+5)]);
+      wall(s.id+'_rear','x',s.z>0?d:c,a,b,[win(s.x,4)]);
+      for(const x of [a,b])wall(s.id+'_end'+x,'z',x,c,d,[],'wallConcrete');
+    }
     return walls;
 }
 export const GROUND_WALLS = groundPlan();

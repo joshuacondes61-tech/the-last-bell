@@ -27,6 +27,7 @@ export interface GameSettings {
   touchSensitivity: number;
   fov: number;
   cameraBob: boolean;
+  retroScreen: boolean;
   reducedMotion: boolean;
   reducedFlashing: boolean;
   reducedJumpscare: boolean;
@@ -46,6 +47,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   touchSensitivity: 1.0,
   fov: 72,
   cameraBob: true,
+  retroScreen: false,
   reducedMotion: false,
   reducedFlashing: false,
   reducedJumpscare: false,

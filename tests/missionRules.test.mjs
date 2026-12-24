@@ -28,6 +28,7 @@ test('interactions require nearby ground floor position', () => {
 });
 test('escape is restricted to the north gate', () => {
   assert.equal(atEmergencyExit({x: 0, y: 0, z: 24}), true);
+  assert.equal(atEmergencyExit({x: 0, y: 0, z: 42}), false);
   assert.equal(atEmergencyExit({x: 20, y: 0, z: 24}), false);
   assert.equal(atEmergencyExit({x: 0, y: 4.6, z: 24}), false);
   assert.equal(atEmergencyExit({x: 0, y: 0, z: 22}), false);

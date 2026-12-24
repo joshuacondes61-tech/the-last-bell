@@ -1,3 +1,4 @@
+import { EAST,NORTH } from './src/game/grounds.ts';
 import { createHunters, stepHunters } from './src/game/hunters.ts';
 import { FLOORS, initialLift, advanceLift, requestLift, inLiftCab, inLiftThreshold, nearLiftCall, isFloorIndex, type LiftState } from './src/game/buildingLayout.ts';
 import 'dotenv/config';
@@ -787,9 +788,9 @@ async function startServer(): Promise<void> {
         if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
           // Basic server-side sanity clamp inside campus bounds
           if(room.lift.phase==='moving'&&inLiftCab(player,room.lift.y)){player.y=room.lift.y;}
-          else {player.x = Math.max(-34, Math.min(34, x));
+          else {player.x = Math.max(-EAST, Math.min(EAST, x));
           player.y = Math.max(0, Math.min(FLOORS[FLOORS.length-1].y+2, y));
-          player.z = Math.max(-25, Math.min(34, z));}
+          player.z = Math.max(-NORTH, Math.min(NORTH, z));}
         }
         if (Number.isFinite(Number(msg.yaw))) player.yaw = Number(msg.yaw);
         if (Number.isFinite(Number(msg.pitch))) player.pitch = Math.max(-1.5, Math.min(1.5, Number(msg.pitch)));

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {tsImport} from 'tsx/esm/api';
 import {CAMPUS_DOORS,WORLD_ITEMS,STATION_POSITIONS} from '../src/game/campusLayout.ts';
+import {sites,EAST,NORTH} from '../src/game/grounds.ts';
 import {FLOORS} from '../src/game/buildingLayout.ts';
 import {CAMERA_FEEDS} from '../src/game/surveillance.ts';
 import {blocked,WardenNavigator,segmentHitsBox} from '../src/game/navigation.ts';
@@ -50,6 +51,21 @@ test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and
     for(let i=0;i<6;i++)game.update(.05);
     assert.ok(Math.hypot(game.pos.x-x,game.pos.z-z)<.1,'blocked '+game.pos.asArray()+' going to '+[x,z]);
   };
+  await t.test('main entrance leads to University Walk and every annex has an accessible approach',()=>{
+    game.pos.set(0,0,-17.5);
+    walk(0,-26);walk(0,-42);walk(0,-26);walk(36,-26);walk(36,0);
+    walk(51,0);walk(51,12);
+    for(const s of sites){
+      for(let offset=0;offset<s.d/2+2;offset+=.15){
+        const z=s.z-Math.sign(s.z)*offset;
+        assert.ok(!game.collidesAt(s.x,z,.36,0),s.name+' approach');
+      }
+      assert.ok(CAMERA_FEEDS.some(c=>c.id===s.id));
+    }
+    for(const x of [-14,14])assert.ok(!game.collidesAt(x,23,.36,0));
+    assert.ok(game.collidesAt(EAST,0,.36,0));
+    assert.ok(game.collidesAt(0,NORTH,.36,0));
+  });
   await t.test('climb and descend the assembled west stairwell with the real player controller',()=>{
     game.pos.set(-9.4,0,-10);
     for(let f=1;f<FLOORS.length;f++){
@@ -127,6 +143,8 @@ test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and
   });
   await t.test('third-person view stops at walls and CCTV lens clears its own housing',()=>{
     game.pos.set(0,0,-20.6);game.yaw=0;
+    assert.ok(game.cameraDistance()>2,'clear sight through the new arch');
+    game.pos.set(-6,0,-20.6);
     assert.ok(game.cameraDistance()<.6);
     game.surveillance='cctv';
     for(const [i,f] of CAMERA_FEEDS.entries()){

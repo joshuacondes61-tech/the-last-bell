@@ -183,6 +183,10 @@ export function SettingsModal({ settings, rendererType, onChange, onClose }: Set
                 Camera Bobbing
               </label>
               <label className="flex items-center gap-2.5 cursor-pointer">
+                <input type="checkbox" checked={settings.retroScreen} onChange={(e)=>update('retroScreen',e.target.checked)} className="accent-red-600"/>
+                VHS / CRT · Scanlines &amp; static
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer">
                 <input type="checkbox" checked={settings.reducedMotion} onChange={(e) => update('reducedMotion', e.target.checked)} className="accent-red-600" />
                 Reduced Motion
               </label>
