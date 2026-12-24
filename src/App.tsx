@@ -252,9 +252,8 @@ function GameShell() {
     return () => clearTimeout(t);
   }, [toast, phase]);
 
-  // Boot Firebase auth listener & connectivity check
+  // Boot Firebase auth listener
   useEffect(() => {
-    void testConnection();
     const unsub = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
       if (user) {
@@ -267,6 +266,12 @@ function GameShell() {
     });
     return () => unsub();
   }, []);
+
+  // Run Firestore connectivity check after 3D engine boot so heavy scene setup does not starve the 10s watch timer
+  useEffect(() => {
+    if (engineStatus === 'loading') return;
+    void testConnection();
+  }, [engineStatus]);
 
   // Unlock Web Audio on first user interaction so menu music box & rain start right away
   useEffect(() => {

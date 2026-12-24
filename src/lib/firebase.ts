@@ -92,27 +92,56 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-let connectionChecked = false;
-export async function testConnection(): Promise<boolean> {
-  if (connectionChecked) return true;
-  connectionChecked = true;
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return false;
-  }
+let connectionCheckPromise: Promise<boolean> | null = null;
+async function probeFirestoreReachable(timeoutMs = 4000): Promise<boolean> {
+  if (typeof fetch !== 'function') return true;
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
-      return true; // rules are active & backend is reachable
-    }
-    if (msg.includes('the client is offline')) {
-      console.warn('Firestore is currently offline; continuing with local/offline mode.');
+    const database = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}`;
+    const url =
+      `https://firestore.googleapis.com/google.firestore.v1.Firestore/Listen/channel` +
+      `?VER=8&database=${encodeURIComponent(database)}&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=${Date.now().toString(36)}&t=1`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'count=0',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+export function testConnection(): Promise<boolean> {
+  if (connectionCheckPromise) return connectionCheckPromise;
+  connectionCheckPromise = (async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return false;
     }
-    return true;
-  }
+    const reachable = await probeFirestoreReachable();
+    if (!reachable) {
+      return false;
+    }
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
+        return true; // rules are active & backend is reachable
+      }
+      if (msg.includes('the client is offline')) {
+        return false;
+      }
+      return true;
+    }
+  })();
+  return connectionCheckPromise;
 }
 
 export interface StoredPlayerProfile {
