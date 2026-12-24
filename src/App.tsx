@@ -1169,6 +1169,11 @@ function GameShell() {
             >
               Resume
             </button>
+            {engineRef.current?.audio.announcing&&<button
+              onClick={()=>{engineRef.current?.audio.skipAnnouncement();setPhase('playing');engineRef.current?.setPaused(false);}}
+              className="w-full py-2.5 bg-black border border-white/20 text-sm text-stone-200">
+              Skip announcement and resume
+            </button>}
             <button
               onClick={() => setModal('settings')}
               className="w-full py-2.5 bg-[#0a0c10] border border-white/15 hover:bg-white/10 text-sm text-stone-200 flex items-center justify-center gap-2"
