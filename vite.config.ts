@@ -58,6 +58,7 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
           globPatterns: [
             '**/*.{js,mjs,css,html,ico,svg,woff,woff2}',
+            'assets/campus/*.mp3',
             'pwa-*.png',
             'apple-touch-icon.png',
             'favicon-*.png',

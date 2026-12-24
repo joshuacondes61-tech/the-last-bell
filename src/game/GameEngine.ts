@@ -842,7 +842,7 @@ export class CampusGameEngine {
     drone.setEnabled(false);
   }
   private closeSurveillance():void {
-    this.surveillance=null;if(this.camera)this.camera.minZ=0.22;if(this.surveillanceLight){this.surveillanceLight.intensity=0;this.surveillanceLight.setEnabled(false);}this.flashlight?.setEnabled(true);this.droneVisual?.setEnabled(false);this.clearInput();
+    this.surveillance=null;this.syncAudioState();if(this.camera)this.camera.minZ=0.22;if(this.surveillanceLight){this.surveillanceLight.intensity=0;this.surveillanceLight.setEnabled(false);}this.flashlight?.setEnabled(true);this.droneVisual?.setEnabled(false);this.clearInput();
   }
   public exitSurveillance():void {this.closeSurveillance();this.focusViewport();}
   public selectCamera(index:number):void {
@@ -881,7 +881,7 @@ export class CampusGameEngine {
     this.dronePosition.set(launch.x,launch.y,launch.z);
     this.droneYaw=this.yaw;this.dronePitch=0.06;
     this.droneSpeed=0;this.droneStatus='Hovering';this.droneLightOn=true;
-    this.surveillance='drone';this.clearInput();this.droneVisual?.setEnabled(false);this.focusViewport();
+    this.surveillance='drone';this.syncAudioState();this.clearInput();this.droneVisual?.setEnabled(false);this.focusViewport();
     this.callbacks.onEventToast('Drone airborne.');
   }
   public toggleDroneLight():void {if(this.surveillance==='drone')this.droneLightOn=!this.droneLightOn;}
@@ -2235,6 +2235,7 @@ export class CampusGameEngine {
       mode === 'menu' || zone === 'Outdoor Courtyard' || zone === '2nd Floor Courtyard Terrace';
     const monsterDistance = this.hunters.length ? Vector3.Distance(this.monsterPos,this.pos) : 999;
     this.audio.setSceneState({
+      flying:this.surveillance==='drone',
       mode,
       outdoor,
       chasing: mode === 'playing' && this.monsterState === 'chase',
@@ -2262,7 +2263,7 @@ export class CampusGameEngine {
     this.focusViewport();
     this.audio.unlock();
     this.syncAudioState();
-    this.audio.playSchoolBell(0.7);
+    if(mode==='survival')this.audio.playAnnouncement();
     if(mode==='explore'){
       this.powerRestored=true;this.securityUnlocked=true;this.circuitSolved=true;
       this.audio.setPowerHum(true);
@@ -2292,7 +2293,7 @@ export class CampusGameEngine {
     this.focusViewport();
     this.audio.unlock();
     this.syncAudioState();
-    this.audio.playSchoolBell(0.7);
+    if(this.active&&initialRoom.elapsedSec<5)this.audio.playAnnouncement();
 
     this.unsubMp?.();
     this.unsubMp = client.onMessage((msg) => {
@@ -2368,6 +2369,7 @@ export class CampusGameEngine {
   };
 
   private resetMatchState(): void {
+    this.audio.resetCampus();
     this.lastBlackout=null;
     this.closeSurveillance();
     this.droneCharge=DRONE_SECONDS;this.cameraIndex=0;this.scanCooldown=0;
@@ -2504,6 +2506,7 @@ export class CampusGameEngine {
 
     if (this.active && (state.status === 'victory' || state.status === 'defeat')) {
       this.active = false;
+      this.audio.resetCampus();
       this.callbacks.onGameEnd(state.status, {
         durationSec: state.elapsedSec,
         objectivesCompleted: state.objectives.filter((o) => o.completed).length,
@@ -3089,6 +3092,7 @@ export class CampusGameEngine {
       if(!this.health){
         this.incapacitated=true;this.active=false;this.closeSurveillance();
         const objectives=this.computeObjectives();
+        this.audio.resetCampus();
         this.callbacks.onGameEnd('defeat',{durationSec:Math.round(this.elapsedSec),objectivesCompleted:objectives.filter(o=>o.completed).length,totalObjectives:objectives.length,playersCount:1});
       }else this.callbacks.onEventToast('Hit! Move away while it retreats.');
     });
@@ -3403,7 +3407,7 @@ export class CampusGameEngine {
         if (!this.collidesAt(this.pos.x, this.pos.z + moveZ / steps)) this.pos.z += moveZ / steps;
       }
 
-      this.audio.playFootstep(
+      if(this.grounded && !this.surveillance)this.audio.playFootstep(
         this.sprinting,
         this.crouching,
         resolveFloorSurface(this.pos.x, this.pos.y, this.pos.z),
@@ -3535,6 +3539,7 @@ export class CampusGameEngine {
       } else {
         this.active = false;
         const objs = this.computeObjectives();
+        this.audio.resetCampus();
         this.callbacks.onGameEnd('victory', {
           durationSec: Math.round(this.elapsedSec),
           objectivesCompleted: Math.min(objs.length, objs.filter((o) => o.completed).length + 1),

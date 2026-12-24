@@ -6,12 +6,14 @@
  * surface-aware player footsteps, and directional stereo Warden stomps + bell chain rattle.
  */
 
+import { CampusAudio } from './campusAudio';
 import type { FloorSurface } from './campusLayout';
 
 export type AudioSceneMode = 'menu' | 'playing' | 'paused';
 
 export interface AudioSceneState {
   mode: AudioSceneMode;
+  flying?: boolean;
   outdoor: boolean;
   chasing: boolean;
   inSight: boolean;
@@ -40,6 +42,12 @@ interface LoopTrack {
 }
 
 export class HorrorAudioEngine {
+  private campus?:CampusAudio;
+  public get announcing(){return !!this.campus?.announcing;}
+  public skipAnnouncement(){this.campus?.skip();}
+  public resetCampus(){this.campus?.reset();}
+  public playAnnouncement(){this.campus?.startIntro();}
+
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private ambientGain: GainNode | null = null;
@@ -115,6 +123,7 @@ export class HorrorAudioEngine {
       this.ambientGain.gain.value = this.ambientVol * 0.78;
       this.ambientGain.connect(this.masterGain);
 
+      this.campus=new CampusAudio(this.ctx,this.masterGain);
       this.createNoiseBuffer();
       this.startFallbackRainBed();
       this.startSubDrone();
@@ -150,6 +159,8 @@ export class HorrorAudioEngine {
 
   public setSceneState(next: AudioSceneState): void {
     this.sceneState = { ...next };
+    if(next.mode==='menu')this.campus?.reset();
+    else this.campus?.setScene(next.mode==='playing',!!next.flying);
     this.applySceneMix();
   }
 
@@ -347,6 +358,14 @@ export class HorrorAudioEngine {
       dreadTarget = Math.max(sanityDread, hidingDread, mirrorRoomDread);
     }
 
+    if(this.announcing){
+      rainTarget*=.3;
+      soundscapeTarget*=.25;
+      musicBoxTarget*=.2;
+      chaseTarget*=.4;
+      tensionTarget*=.4;
+      dreadTarget*=.25;
+    }
     const rainTrack = this.loops.rain;
     if (rainTrack) {
       rainTrack.gain.gain.setTargetAtTime(Math.max(0.0001, rainTarget), now, 0.5);
@@ -594,6 +613,7 @@ export class HorrorAudioEngine {
   }
 
   public playElevatorChime(): void {
+    if(this.campus?.chime())return;
     if (!this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     // Slightly eerie weathered two-tone university lift chime
@@ -626,6 +646,7 @@ export class HorrorAudioEngine {
   }
 
   public playSchoolBell(intensity = 0.55): void {
+    if(this.announcing)return;
     if (!this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     if (now - this.lastBellAt < 4) return;
@@ -685,6 +706,7 @@ export class HorrorAudioEngine {
     if (now - this.lastFootstepAt < interval) return;
     this.lastFootstepAt = now;
     this.footstepSide *= -1;
+    if(this.campus?.footstep(sprinting,crouching,this.footstepSide))return;
 
     const baseVol = sprinting ? 0.28 : crouching ? 0.075 : 0.16;
     const jitter = 0.88 + Math.random() * 0.24;
@@ -812,6 +834,7 @@ export class HorrorAudioEngine {
     const now = this.ctx.currentTime;
     const prox = Math.max(0, 1 - distance / 28);
 
+    if(chasing||inSight||distance<4)this.campus?.growl(distance,relAngleRad);
     // Heartbeat speeds up sharply when monster is close or in direct LOS
     const hbInterval =
       chasing || inSight
@@ -1109,6 +1132,7 @@ export class HorrorAudioEngine {
 
   public dispose(): void {
     this.disposed = true;
+    this.campus?.dispose();
     try {
       this.fallbackRainSource?.stop();
       this.fallbackRainSource?.disconnect();

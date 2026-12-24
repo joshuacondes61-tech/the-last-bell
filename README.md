@@ -78,3 +78,16 @@ browser is still needed before production release.
 Phones default to Performance (Low) graphics and WebGL, with independent render resolution rather than native device-pixel-ratio rendering. Existing phone graphics settings migrate once to Performance + Adaptive Quality; players can change them again in Settings. Static walls, slabs and stair details are batched spatially; collisions, moving elevator components and doors remain separate. Performance mode reduces visual effects and uses lighter architecture materials and brighter ambient illumination. When sustained frame drops occur, Adaptive Quality enters an emergency render tier and lowers resolution further; a manual preset change resets that tier. The actual FPS depends on the phone and browser.
 
 The landscape HUD uses compact corner vitals and collapsible objectives; the offline banner is an icon in live gameplay. Drone flight has its own camera HUD and touch controls (joystick, arrows for altitude, boost, drag to look, light, recall).
+
+## Campus audio
+
+Survival and new co-op sessions open with a short security alarm and the recorded school announcement. Pause to skip the announcement. Practice and Free Explore omit both. The master volume controls these effects. The campus clips are precached for offline play.
+
+The recordings in public/assets/campus are trimmed mono edits of these supplied files.
+
+- Alarm — freesound_community-security-alarm-80493.mp3
+- PA announcement — audio from 20261224-0404-56.9885307.mp4
+- Drone launch and rotor loop — klemenflerin-drone-fly-397287.mp3
+- Elevator chime — frigginmouse-ding-dong-new-267803.mp3
+- Three walking samples — freesound_community-concrete-footsteps-6752.mp3
+- Directional growl — dragon-studio-creepy-monster-growling-472378.mp3
