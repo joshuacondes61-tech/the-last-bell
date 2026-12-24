@@ -1,13 +1,18 @@
 // Shared architecture coordinates for the renderer, physics, map and server.
-export const FLOORS = [
-  { index: 0, y: 0, label: 'G', name: 'Ground Campus' },
-  { index: 1, y: 4.6, label: '2F', name: 'Academic Terrace' },
-  { index: 2, y: 9.2, label: '3F', name: 'Abandoned Laboratories' },
-  { index: 3, y: 13.8, label: '4F', name: 'Records & Observatory' },
-] as const;
-export type FloorIndex = (typeof FLOORS)[number]['index'];
 export const FLOOR_HEIGHT = 4.6;
-export const BUILDING_BOUNDS = { minX: -10.8, maxX: 10.8, minZ: -20.8, maxZ: -11 };
+const departments = [
+  'Ground Campus','Academic Terrace','Abandoned Laboratories','Records & Observatory',
+  'Fine Arts','Civil Engineering','Chemistry','Social Sciences','Architecture',
+  'Biology','Music & Theatre','Nursing','Mathematics','Mechanical Engineering',
+  'Teacher Education','Humanities','Electronics','Research Library','Computer Science',
+  'Earth Sciences','Communications','Robotics','Graduate Studies','Sky Observatory',
+];
+export const FLOORS = departments.map((name,index)=>({
+  index, name, label:index===0?'G':(index+1)+'F', y:Math.round(index*FLOOR_HEIGHT*10)/10,
+}));
+export const TOP_FLOOR = FLOORS.length-1;
+export type FloorIndex = number;
+export const BUILDING_BOUNDS = { minX: -30, maxX: 30, minZ: -24, maxZ: -11 };
 export const LIFT = { centerX: 5.8, centerZ: -18.8, width: 3.8, depth: 2.65, height: 2.9, doorWidth: 1.7, doorHeight: 2.35, doorZ: -17.475 };
 export const LIFT_CALL_X = 4.45;
 export const LIFT_CALL_Z = -16.94;
@@ -18,16 +23,25 @@ export const STAIR_FAR_Z = -3.5;
 export const STAIR_WIDTH = 2.4;
 export const STAIR_LANES = [-9.4, -6.7] as const;
 export const STAIR_STEPS = 12;
-export const UPPER_ROOMS = FLOORS.slice(1).flatMap(f => [
-  { id: 'upper_' + f.index + '_west', floor: f.index, y: f.y, name: ({1:'Lecture Room 201',2:'Physics Laboratory',3:'Records Archive'} as Record<number,string>)[f.index], minX: -10.8, maxX: -3, minZ: -20.8, maxZ: -16.7, doorX: -7 },
-  { id: 'upper_' + f.index + '_east', floor: f.index, y: f.y, name: ({1:'Study Lounge',2:'Computer Archive',3:'Observation Room'} as Record<number,string>)[f.index], minX: -3, maxX: 3.65, minZ: -20.8, maxZ: -16.7, doorX: 0 },
-]);
+const wings = [
+  ['studio',-30,-20,-25,'Studio'],['library',-20,-10.8,-15,'Reading Room'],
+  ['west',-10.8,-3,-7,'Lecture Hall'],['east',-3,3.65,0,'Seminar Room'],
+  ['lab',8,19,13.5,'Lab'],['workshop',19,30,24.5,'Workshop'],
+] as const;
+const originalRooms: Record<string,string> = {
+  '1_west':'Lecture Room 201','1_east':'Study Lounge','2_west':'Physics Laboratory',
+  '2_east':'Computer Archive','3_west':'Records Archive','3_east':'Observation Room',
+};
+export const UPPER_ROOMS=FLOORS.slice(1).flatMap(f=>wings.map(([key,minX,maxX,doorX,kind],i)=>({
+  id:'upper_'+f.index+'_'+key,floor:f.index,y:f.y,doorX,minX,maxX,minZ:-24,maxZ:-16.7,
+  name:originalRooms[f.index+'_'+key]??kind+' '+((f.index+1)*100+i+1),
+})));
 type Rect = {minX:number;maxX:number;minZ:number;maxZ:number};
 export function withinRect(x:number,z:number,r:Rect,margin=0):boolean {
   return x >= r.minX-margin && x <= r.maxX+margin && z >= r.minZ-margin && z <= r.maxZ+margin;
 }
 export function isFloorIndex(n:unknown): n is FloorIndex { return typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < FLOORS.length; }
-export function closestFloor(y:number):FloorIndex { return Math.max(0, Math.min(3, Math.round(y / FLOOR_HEIGHT))) as FloorIndex; }
+export function closestFloor(y:number):FloorIndex { return Math.max(0, Math.min(TOP_FLOOR, Math.round(y / FLOOR_HEIGHT))) as FloorIndex; }
 export const STAIR_FLIGHTS = FLOORS.slice(0,-1).flatMap(f => [
   { id: f.index + '_up', x: STAIR_LANES[0], fromZ: STAIR_NEAR_Z, toZ: STAIR_FAR_Z, fromY: f.y, toY: f.y + FLOOR_HEIGHT/2 },
   { id: f.index + '_back', x: STAIR_LANES[1], fromZ: STAIR_FAR_Z, toZ: STAIR_NEAR_Z, fromY: f.y + FLOOR_HEIGHT/2, toY: f.y + FLOOR_HEIGHT },
@@ -45,7 +59,7 @@ export function walkableHeight(x:number,z:number,currentY:number,liftY:number):n
   const candidates = [0];
   if (withinRect(x,z,SHAFT_BOUNDS) && Math.abs(currentY-liftY)<1.4) candidates.push(liftY);
   if (withinRect(x,z,BUILDING_BOUNDS) && !withinRect(x,z,SHAFT_BOUNDS)) {
-    for(const f of FLOORS) candidates.push(f.y);
+    candidates.push(FLOORS[Math.min(TOP_FLOOR,Math.max(0,Math.floor((currentY+.5)/FLOOR_HEIGHT)))].y);
   }
   for(const l of STAIR_LANDINGS) if(withinRect(x,z,l,0.015)) candidates.push(l.y);
   for(const f of STAIR_FLIGHTS) {
@@ -83,7 +97,7 @@ export function advanceLift(state:LiftState,dt:number,obstructed=false):LiftStat
   }
   if(state.phase==='moving') {
     const end=FLOORS[state.target].y;
-    const duration=Math.max(2,Math.abs(end-state.startY)/2.7+0.6);
+    const duration=Math.min(13,Math.max(2,Math.abs(end-state.startY)/4.5+0.6));
     const progress=Math.min(1,state.progress+dt/duration);
     const t=progress*progress*(3-2*progress);
     const y=state.startY+(end-state.startY)*t;

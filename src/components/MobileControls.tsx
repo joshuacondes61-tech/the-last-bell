@@ -41,7 +41,9 @@ export function MobileControls({
     const origin = stickOrigin.current;
     if (!origin || origin.id !== e.pointerId) return;
     const t = e;
-    const maxR = Math.max(25, e.currentTarget.clientWidth * 0.32);
+    const width=e.currentTarget.getBoundingClientRect().width;
+    const ratio=e.currentTarget.clientWidth/width;
+    const maxR = Math.max(18, width * 0.32);
     const dx = t.clientX - origin.x;
     const dy = t.clientY - origin.y;
     const dist = Math.hypot(dx, dy);
@@ -49,7 +51,7 @@ export function MobileControls({
     const angle = Math.atan2(dy, dx);
     const kx = Math.cos(angle) * clamped;
     const ky = Math.sin(angle) * clamped;
-    if (knob.current) knob.current.style.transform = `translate3d(${kx}px,${ky}px,0)`;
+    if (knob.current) knob.current.style.transform = `translate3d(${kx*ratio}px,${ky*ratio}px,0)`;
     onInput({ moveX: kx / maxR, moveZ: -ky / maxR });
   };
 

@@ -5,7 +5,8 @@ import { CAMPUS_ZONES, CAMPUS_DOORS, WORLD_ITEMS } from '../src/game/campusLayou
 import { CAMERA_FEEDS } from '../src/game/surveillance.ts';
 import { isNearFloorInteraction } from '../src/game/missionRules.ts';
 
-test('four floors have real walkable heights; stairs climb and descend one tread at a time',()=>{
+test('24 floors have real walkable heights; stairs climb and descend one tread at a time',()=>{
+  assert.equal(FLOORS.length,24);assert.equal(FLOORS.at(-1).label,"24F");
   for(const f of FLOORS)assert.equal(walkableHeight(0,-14,f.y,0),f.y);
   assert.equal(walkableHeight(0,-14,0,0),0);
   assert.equal(walkableHeight(LIFT.centerX,LIFT.centerZ,9.2,9.2),9.2);
@@ -24,9 +25,9 @@ test('four floors have real walkable heights; stairs climb and descend one tread
     }
   }
 });
-test('lift reaches all four floors and never opens unoccupied landing doors',()=>{
+test('lift reaches all 24 floors and never opens unoccupied landing doors',()=>{
   let lift=initialLift();
-  for(const destination of [3,1,2,0]){
+  for(const destination of [...FLOORS.slice(1).map(f=>f.index),0,23,0]){
     lift=requestLift(lift,destination);
     assert.equal(lift.phase,'closing');
     for(let i=0;i<500&&lift.phase!=='idle';i++){
@@ -50,11 +51,11 @@ test('solid wall rectangles preserve actual door and window apertures',()=>{
   assert.equal(inside(7,2),false);assert.equal(inside(7,0.5),true);assert.equal(inside(7,3.7),true);
   assert.equal(inside(4,2),true);
 });
-test('all ground zones and six upper rooms have inspection feeds; interactions stay on correct floor',()=>{
+test('all ground zones and 138 upper rooms have inspection feeds; interactions stay on correct floor',()=>{
   assert.equal(new Set(CAMERA_FEEDS.map(c=>c.id)).size,CAMERA_FEEDS.length);
   for(const z of CAMPUS_ZONES.filter(z=>z.floorY===0))assert.equal(CAMERA_FEEDS.some(c=>c.id===z.id),true);
-  for(const f of FLOORS.slice(1))assert.equal(CAMERA_FEEDS.filter(c=>c.floor===f.index).length,4);
-  assert.equal(CAMPUS_DOORS.filter(d=>d.y>0).length,6);
+  for(const f of FLOORS.slice(1))assert.equal(CAMERA_FEEDS.filter(c=>c.floor===f.index).length,8);
+  assert.equal(CAMPUS_DOORS.filter(d=>d.y>0).length,138);
   for(const tool of ['drone','scanner'])assert.ok(WORLD_ITEMS.some(i=>i.type===tool));
   const item=WORLD_ITEMS.find(i=>i.id==='item_bat_3f');
   assert.equal(isNearFloorInteraction({x:item.x,y:0,z:item.z},item,2,0.9),false);

@@ -73,11 +73,11 @@ export function DroneHud({telemetry,health,onInput,onRecall,onLight}:Props){
     <div className="touch-controls absolute inset-0 pointer-events-none">
       <div className="drone-stick absolute left-5 bottom-5 w-28 h-28 rounded-full bg-black/35 border border-white/25 pointer-events-auto touch-none flex items-center justify-center select-none"
         onPointerDown={e=>{if(joystick.current)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);joystick.current={id:e.pointerId,x:e.clientX,y:e.clientY};}}
-        onPointerMove={e=>{const p=joystick.current;if(!p||p.id!==e.pointerId)return;const dx=e.clientX-p.x,dy=e.clientY-p.y,r=Math.max(25,e.currentTarget.clientWidth*0.32),len=Math.max(1,Math.hypot(dx,dy)/r);const x=dx/len,y=dy/len;if(knob.current)knob.current.style.transform=`translate3d(${x}px,${y}px,0)`;onInput({moveX:x/r,moveZ:-y/r});}}
+        onPointerMove={e=>{const p=joystick.current;if(!p||p.id!==e.pointerId)return;const dx=e.clientX-p.x,dy=e.clientY-p.y,r=Math.max(18,e.currentTarget.getBoundingClientRect().width*0.32),len=Math.max(1,Math.hypot(dx,dy)/r);const x=dx/len,y=dy/len;if(knob.current)knob.current.style.transform=`translate3d(${x*e.currentTarget.clientWidth/e.currentTarget.getBoundingClientRect().width}px,${y*e.currentTarget.clientWidth/e.currentTarget.getBoundingClientRect().width}px,0)`;onInput({moveX:x/r,moveZ:-y/r});}}
         onPointerUp={endStick} onPointerCancel={endStick} onLostPointerCapture={endStick} aria-label="Drone movement joystick">
         <span className="block w-11 h-11 rounded-full border border-white/50 bg-white/25" ref={knob}/>
       </div>
-      <div className="absolute right-5 bottom-5 flex items-end gap-2 pointer-events-auto">
+      <div className="drone-actions absolute right-5 bottom-5 flex items-end gap-2 pointer-events-auto">
         <button {...holdProps(pressed=>{setBoosting(pressed);onInput({sprint:pressed});})} aria-label="Boost drone" className={btn+' w-12 h-12 '+(boosting?'bg-teal-700':'')}><Zap size={19}/></button>
         <div className="flex flex-col gap-2">
           <button {...holdProps(pressed=>altitude(1,pressed))} aria-label="Raise drone" className={btn+' w-12 h-12 '+(ascending?'bg-teal-700':'')}><ArrowUp size={23}/></button>

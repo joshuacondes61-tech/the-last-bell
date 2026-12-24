@@ -1,4 +1,4 @@
-import { blocked, WardenNavigator } from './src/game/navigation.ts';
+import { createHunters, stepHunters } from './src/game/hunters.ts';
 import { FLOORS, initialLift, advanceLift, requestLift, inLiftCab, inLiftThreshold, nearLiftCall, isFloorIndex, type LiftState } from './src/game/buildingLayout.ts';
 import 'dotenv/config';
 import crypto from 'node:crypto';
@@ -12,7 +12,6 @@ import type {
   CharacterAppearance,
   DeveloperStatsSnapshot,
   DifficultyLevel,
-  MonsterAIState,
   NetDoorState,
   NetMonsterState,
   NetPlayerState,
@@ -20,7 +19,7 @@ import type {
   RoomSnapshot,
 } from './src/game/types.ts';
 import { atEmergencyExit, canRestorePower, canUnlockExit, isNearGroundInteraction, isNearFloorInteraction } from './src/game/missionRules.ts';
-import { CAMPUS_DOORS, PATROL_WAYPOINTS, STATION_POSITIONS, WORLD_ITEMS } from './src/game/campusLayout.ts';
+import { CAMPUS_DOORS, STATION_POSITIONS, WORLD_ITEMS } from './src/game/campusLayout.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -64,10 +63,11 @@ interface InternalRoom {
   securityUnlocked: boolean;
   exitUnlocked: boolean;
   monster: NetMonsterState;
-  monsterWaypointIdx: number;
-  monsterStateTimer: number;
-  monsterAttackCooldown: number;
-  lastInvestigatePos: { x: number; z: number } | null;
+  hunters: NetMonsterState[];
+
+
+
+
   startedAtMs: number;
   elapsedSec: number;
   createdAtMs: number;
@@ -238,6 +238,7 @@ function serializeRoom(room: InternalRoom): RoomSnapshot {
     securityUnlocked: room.securityUnlocked,
     exitUnlocked: room.exitUnlocked,
     lift:room.lift,
+    hunters: room.hunters,
     monster: {
       x: Number(room.monster.x.toFixed(3)),
       y: Number(room.monster.y.toFixed(3)),
@@ -277,18 +278,8 @@ function resetRoomForMatch(room: InternalRoom): void {
   room.circuitSolved = false;
   room.securityUnlocked = false;
   room.exitUnlocked = false;
-  room.monster = {
-    x: STATION_POSITIONS.wardenSpawn.x,
-    y: STATION_POSITIONS.wardenSpawn.y,
-    z: STATION_POSITIONS.wardenSpawn.z,
-    yaw: 0,
-    state: 'patrol',
-    targetPlayerId: null,
-  };
-  room.monsterWaypointIdx = 6;
-  room.monsterStateTimer = 0;
-  room.monsterAttackCooldown = 0;
-  room.lastInvestigatePos = null;
+  room.hunters=createHunters();
+  room.monster=room.hunters[0];
   room.startedAtMs = Date.now();
   room.elapsedSec = 0;
 
@@ -319,10 +310,7 @@ function resetRoomForMatch(room: InternalRoom): void {
   }
 }
 
-const navigators = new WeakMap<InternalRoom,WardenNavigator>();
 function stepMonsterAI(room: InternalRoom, dt: number): void {
-  const speedMul =
-    room.difficulty === 'nightmare' ? 1.38 : room.difficulty === 'hard' ? 1.18 : 1.0;
   const activePlayers = Array.from(room.players.values()).filter(
     (p) => p.connected && !p.eliminated && !p.escaped,
   );
@@ -333,106 +321,12 @@ function stepMonsterAI(room: InternalRoom, dt: number): void {
     }
     return;
   }
-  room.monsterAttackCooldown = Math.max(0, room.monsterAttackCooldown - dt);
-
-  // Detect nearest visible/noisy player
-  let bestChase: InternalPlayer | null = null;
-  let bestChaseDist = Infinity;
-  let bestNoise: InternalPlayer | null = null;
-  let bestNoiseDist = Infinity;
-
-  for (const p of activePlayers) {
-    if (p.incapacitated || Math.abs(p.y - room.monster.y) >= 2.2) continue;
-    const dx = p.x - room.monster.x;
-    const dz = p.z - room.monster.z;
-    const dist = Math.hypot(dx, dz);
-    const sightRange = (p.flashlightOn ? 16 : 9) * speedMul;
-    const heardRange = p.sprinting ? 20 : p.moving ? (p.crouching ? 3.5 : 10) : 0;
-
-    if (!p.hiding && dist < sightRange && dist < bestChaseDist && !blocked(room.monster,p,room.doors)) {
-      bestChase = p;
-      bestChaseDist = dist;
-    } else if (!p.hiding && dist < heardRange && dist < bestNoiseDist) {
-      bestNoise = p;
-      bestNoiseDist = dist;
-    }
-  }
-
-  let targetX = room.monster.x;
-  let targetZ = room.monster.z;
-  let moveSpeed = 2.4 * speedMul;
-  let nextState: MonsterAIState = room.monster.state;
-
-  if (bestChase) {
-    nextState = 'chase';
-    room.monster.targetPlayerId = bestChase.id;
-    targetX = bestChase.x;
-    targetZ = bestChase.z;
-    room.lastInvestigatePos = { x: bestChase.x, z: bestChase.z };
-    moveSpeed = 4.6 * speedMul;
-    room.monsterStateTimer = 4.0;
-
-    // Catch check
-    if (room.monsterAttackCooldown <= 0 && bestChaseDist < 1.35 && Math.abs(bestChase.y - room.monster.y) < 1.8) {
-      room.monsterAttackCooldown = 2.6;
-      bestChase.health = Math.max(0, bestChase.health - 34);
-      if (bestChase.health <= 0) {
-        bestChase.incapacitated = true;
-        broadcast(room, { type: 'event', message: `${bestChase.name} was incapacitated by The Warden!` });
-      } else {
-        broadcast(room, { type: 'event', message: `The Warden struck ${bestChase.name}!` });
-      }
-      // Slight knockback cooldown via lost state timer
-      const retreat={x:room.monster.x-(bestChase.x-room.monster.x)*1.6,z:room.monster.z-(bestChase.z-room.monster.z)*1.6};
-      if(!blocked(room.monster,retreat,room.doors,.29))Object.assign(room.monster,retreat);
-      room.monsterStateTimer = 2.2;
-      nextState = 'search';
-      sendTo(bestChase.socket, { type: 'player:damaged', health: bestChase.health, incapacitated: bestChase.incapacitated });
-    }
-  } else if (bestNoise) {
-    nextState = 'investigate';
-    room.monster.targetPlayerId = null;
-    room.lastInvestigatePos = { x: bestNoise.x, z: bestNoise.z };
-    targetX = bestNoise.x;
-    targetZ = bestNoise.z;
-    moveSpeed = 3.2 * speedMul;
-    room.monsterStateTimer = 5.0;
-  } else if (room.lastInvestigatePos && room.monsterStateTimer > 0) {
-    room.monsterStateTimer -= dt;
-    nextState = room.monsterStateTimer < 2.2 ? 'search' : 'investigate';
-    targetX = room.lastInvestigatePos.x;
-    targetZ = room.lastInvestigatePos.z;
-    moveSpeed = 2.8 * speedMul;
-    if (room.monsterStateTimer <= 0) {
-      room.lastInvestigatePos = null;
-      nextState = 'patrol';
-    }
-  } else {
-    nextState = 'patrol';
-    room.monster.targetPlayerId = null;
-    const wp = PATROL_WAYPOINTS[room.monsterWaypointIdx % PATROL_WAYPOINTS.length];
-    targetX = wp.x;
-    targetZ = wp.z;
-    if (Math.hypot(targetX - room.monster.x, targetZ - room.monster.z) < 1.2) {
-      room.monsterWaypointIdx = (room.monsterWaypointIdx + 1) % PATROL_WAYPOINTS.length;
-    }
-  }
-
-  const dx = targetX - room.monster.x;
-  const dz = targetZ - room.monster.z;
-  const dist = Math.hypot(dx, dz);
-  if (dist > 0.15) {
-    const step = Math.min(dist, moveSpeed * dt);
-    let nav=navigators.get(room);
-    if(!nav){nav=new WardenNavigator();navigators.set(room,nav);}
-    const x=room.monster.x,z=room.monster.z;
-    if(nav.move(room.monster,{x:targetX,z:targetZ},step,dt,room.doors)){
-      room.monster.yaw=Math.atan2(room.monster.x-x,room.monster.z-z);
-    }else if(nextState==='patrol'){
-      room.monsterWaypointIdx=(room.monsterWaypointIdx+1)%PATROL_WAYPOINTS.length;
-    }
-  }
-  room.monster.state = nextState;
+  stepHunters(room.hunters,activePlayers,room.doors,dt,room.difficulty,p=>{
+    p.health=Math.max(0,p.health-34);
+    p.incapacitated=p.health===0;
+    sendTo(p.socket,{type:'player:damaged',health:p.health,incapacitated:p.incapacitated});
+    broadcast(room,{type:'event',message:p.name+(p.incapacitated?' was incapacitated.':' was struck!')});
+  });
 
   // Check if all players are down/eliminated/escaped
   const stillStanding = activePlayers.filter((p) => !p.incapacitated);
@@ -498,6 +392,7 @@ setInterval(() => {
           lift:room.lift,
           elapsedSec: Math.round(room.elapsedSec),
           monster: room.monster,
+          hunters: room.hunters,
           players: Array.from(room.players.values()).map((p) => ({
             id: p.id,
             x: Number(p.x.toFixed(3)),
@@ -727,6 +622,7 @@ async function startServer(): Promise<void> {
             circuitSolved: false,
             securityUnlocked: false,
             exitUnlocked: false,
+            hunters: createHunters(),
             monster: {
               x: STATION_POSITIONS.wardenSpawn.x,
               y: STATION_POSITIONS.wardenSpawn.y,
@@ -735,10 +631,10 @@ async function startServer(): Promise<void> {
               state: 'patrol',
               targetPlayerId: null,
             },
-            monsterWaypointIdx: 6,
-            monsterStateTimer: 0,
-            monsterAttackCooldown: 0,
-            lastInvestigatePos: null,
+
+
+
+
             startedAtMs: 0,
             elapsedSec: 0,
             createdAtMs: Date.now(),
@@ -892,7 +788,7 @@ async function startServer(): Promise<void> {
           // Basic server-side sanity clamp inside campus bounds
           if(room.lift.phase==='moving'&&inLiftCab(player,room.lift.y)){player.y=room.lift.y;}
           else {player.x = Math.max(-34, Math.min(34, x));
-          player.y = Math.max(0, Math.min(FLOORS[3].y+2, y));
+          player.y = Math.max(0, Math.min(FLOORS[FLOORS.length-1].y+2, y));
           player.z = Math.max(-25, Math.min(34, z));}
         }
         if (Number.isFinite(Number(msg.yaw))) player.yaw = Number(msg.yaw);

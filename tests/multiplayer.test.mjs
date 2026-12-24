@@ -57,7 +57,8 @@ test('co-op lifecycle: ready checks, match start, session restoration, floor lif
   guest.send({type:'room:ready', ready:true});
   await host.take('room:state', m => m.state.players.every(p => p.ready));
   host.send({type:'room:start'});
-  await host.take('room:state', m => m.state.status === 'in_progress');
+  const started=await host.take('room:state', m => m.state.status === 'in_progress');
+  assert.equal(started.state.hunters.length,25);
   guest.send({type:'player:action',action:'collect_item',itemId:'item_exit_key'});
   const denied = await guest.take('room:state', m => m.state.status === 'in_progress');
   assert.equal(denied.state.collectedItemIds.includes('item_exit_key'), false);

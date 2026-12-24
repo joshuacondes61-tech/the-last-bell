@@ -457,8 +457,10 @@ export function buildWardenRig(scene:Scene):WardenRig {
     box('sole'+side,foot,0,-0.103,0.09,0.19,0.055,0.33,voidMat);
     return {hip,knee,foot};
   });
-  let phase=0,blend=0;
+  let phase=0,blend=0,attack=0;
   const animate=(dt:number,state:string,travelSpeed?:number)=>{
+    attack=state==='strike'?Math.min(1,attack+dt/.46):0;
+    const swing=Math.sin(attack*Math.PI*.82);
     const chase=state==='chase',speed=travelSpeed??(chase?4.2:2.2);
     const target=Math.min(1,speed/0.9);blend+=(target-blend)*Math.min(1,dt*10);
     phase+=dt*Math.max(1.8,speed*3.25);
@@ -466,7 +468,8 @@ export function buildWardenRig(scene:Scene):WardenRig {
     hips.position.y=1.18+Math.abs(Math.sin(phase))*0.045*blend;
     hips.rotation.z=Math.sin(phase)*0.045*blend;
     torso.rotation.x=(chase?0.25:0.10)+(Math.sin(phase*2)*0.035*blend);
-    torso.rotation.y=Math.sin(phase)*0.09*blend;
+    torso.rotation.y=Math.sin(phase)*0.09*blend+swing*.48;
+    torso.rotation.x+=swing*.38;
     for(let i=0;i<2;i++){
       const sin=Math.sin(phase+i*Math.PI),lift=Math.max(0,-sin);
       legs[i].hip.rotation.x=sin*stride*blend;
@@ -475,6 +478,10 @@ export function buildWardenRig(scene:Scene):WardenRig {
       arms[i].shoulder.rotation.x=(chase?-0.55:0.04)-sin*(chase?0.62:0.43)*blend;
       arms[i].elbow.rotation.x=-(chase?0.5:0.14)-Math.max(0,sin)*0.19*blend;
       arms[i].hand.rotation.x=0.08+sin*0.15*blend;
+      if(state==='strike'){
+        arms[i].shoulder.rotation.x-=swing*(i?1.98:1.22);
+        arms[i].elbow.rotation.x-=.38*swing;
+      }
       tails[i].rotation.x=-0.10+sin*0.19*blend;
     }
     head.rotation.z=Math.sin(phase*0.38)*0.10;

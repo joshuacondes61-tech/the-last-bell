@@ -1,5 +1,6 @@
 import { GROUND_WALLS } from './groundPlan';
-import { WardenNavigator, segmentHitsBox } from './navigation';
+import { createHunters, stepHunters } from './hunters';
+import { segmentHitsBox } from './navigation';
 import {
   Color3,
   Color4,
@@ -31,13 +32,12 @@ import {
   CAMPUS_ZONES,
   ELEVATOR_CONFIG,
   HIDING_SPOTS,
-  PATROL_WAYPOINTS,
   STATION_POSITIONS,
   WORLD_ITEMS,
   resolveFloorSurface,
   resolveZoneName,
 } from './campusLayout';
-import { BUILDING_BOUNDS, FLOORS, FLOOR_HEIGHT, LIFT, LIFT_CALL_X, LIFT_CALL_Z, SHAFT_BOUNDS, STAIR_BOUNDS, STAIR_FLIGHTS, STAIR_LANDINGS, STAIR_STEPS, STAIR_WIDTH, UPPER_ROOMS, advanceLift, closestFloor, inLiftCab, inLiftThreshold, initialLift, isFloorIndex, liftDoorPassable, nearLiftCall, requestLift, walkableHeight, wallRectangles, type FloorIndex, type LiftState, type WallOpening } from './buildingLayout';
+import { BUILDING_BOUNDS, FLOORS, TOP_FLOOR, FLOOR_HEIGHT, LIFT, LIFT_CALL_X, LIFT_CALL_Z, SHAFT_BOUNDS, STAIR_BOUNDS, STAIR_FLIGHTS, STAIR_LANDINGS, STAIR_STEPS, STAIR_WIDTH, UPPER_ROOMS, advanceLift, closestFloor, inLiftCab, inLiftThreshold, initialLift, isFloorIndex, liftDoorPassable, nearLiftCall, requestLift, walkableHeight, wallRectangles, type FloorIndex, type LiftState, type WallOpening } from './buildingLayout';
 import { atEmergencyExit, canRestorePower, canUnlockExit, isNearGroundInteraction, isNearFloorInteraction } from './missionRules';
 import { advanceDroneFlight, findDroneLaunch, readFlightInput, DRONE_RADIUS, DRONE_HALF_HEIGHT, type DronePoint, type FlightResult } from './droneFlight';
 import { isMobileDevice, renderScale } from './performanceProfile';
@@ -52,7 +52,7 @@ import type {
   DifficultyLevel,
   GameSettings,
   InventoryItem,
-  MonsterAIState,
+  MonsterAIState, NetMonsterState, SoloMode,
   NetPlayerState,
   ObjectiveState,
   PlayerHudState,
@@ -172,7 +172,7 @@ export class CampusGameEngine {
   private swayTrees: Array<{ node: TransformNode; phase: number }> = [];
   private customAssets: Array<{ dispose: () => void }> = [];
   private tvStaticLights: Array<{ light: PointLight; phase: number }> = [];
-  // Working Service Elevator (Ground y=0 <-> 2F y=4.6)
+  // Working Service Elevator (G to 24F)
   private elevatorCab: TransformNode | null = null;
   private elevatorCabLight: PointLight | null = null;
   private elevatorCabDoors: { left: Mesh; right: Mesh } | null = null;
@@ -247,12 +247,11 @@ export class CampusGameEngine {
   private monsterPos = new Vector3(STATION_POSITIONS.wardenSpawn.x, 0, STATION_POSITIONS.wardenSpawn.z);
   private monsterYaw = 0;
   private monsterState: MonsterAIState = 'patrol';
-  private monsterWpIdx = 6;
-  private navigator = new WardenNavigator();
+  private mode:SoloMode='survival';
+  private hunters:NetMonsterState[]=createHunters();
+  private otherRig:WardenRig|null=null;
+  private rigOwners=new WeakMap<WardenRig,number>();
   private dragPointer: { id:number; x:number; y:number } | null = null;
-  private monsterTimer = 0;
-  private lastInvestigate: { x: number; z: number } | null = null;
-  private attackCooldown = 0;
   private jumpscareCooldown = 0;
   private jumpscareArmed = true;
   private jumpscareShakeTimer = 0;
@@ -395,8 +394,12 @@ export class CampusGameEngine {
     );
     fl.diffuse = new Color3(1.0, 0.94, 0.82);
     fl.specular = new Color3(0.95, 0.92, 0.85);
-    fl.intensity = 3.6;
-    fl.range = 34;
+    fl.intensity = 0;
+    fl.angle=Math.PI/3.1;
+    fl.innerAngle=.38;
+    fl.exponent=2;
+    fl.falloffType=SpotLight.FALLOFF_STANDARD;
+    fl.range = 22;
     fl.renderPriority = 10;
     this.flashlight = fl;
 
@@ -413,6 +416,8 @@ export class CampusGameEngine {
         this.originalArchitectureMaterials.set(mesh, mesh.material);
       }
     }
+    this.installFloorCulling(scene);
+    this.renderReady=true;
     this.buildParticles(scene);
 
     // Local player 3D rig (visible in third-person view)
@@ -538,6 +543,7 @@ export class CampusGameEngine {
   private buildCampusGeometry(scene: Scene): void {
     const mats = this.materials!;
 
+    this.addWallBox(scene,'campus_foundation',0,-.22,.9,62.6,.32,44.4,mats.floorConcrete,false);
     // Build each zone floor, ceiling, and subtle zone lighting
     for (const z of CAMPUS_ZONES) {
       if(z.floorY<0) continue; // inaccessible legacy basement geometry intersected the ground slab
@@ -593,6 +599,7 @@ export class CampusGameEngine {
         fixMat.emissiveColor = Color3.FromHexString(z.lightColor).scale(0.65);
         fixMat.albedoColor = Color3.FromHexString('#cbd5e1');
         fixture.material = fixMat;
+        this.fixtures.set(fixMat,fixMat.emissiveColor);
         fixture.freezeWorldMatrix();
       }
 
@@ -627,7 +634,7 @@ export class CampusGameEngine {
 
     // Working Service Elevator, Walkable West Courtyard Staircase, 2F Terrace & Enhanced Surroundings
     this.buildElevatorAndTerrace(scene);
-    this.buildCourtyardStaircase(scene);
+    this.ensureLevels(0);
     this.buildCampusSurroundings(scene);
     this.buildUploadedProps(scene);
     this.buildSurveillance(scene);
@@ -844,9 +851,9 @@ export class CampusGameEngine {
   }
   private droneCanOccupy(p:DronePoint):boolean {
     // The quadcopter has its own short collision profile, not the player's body.
-    if(p.x < -30.9 || p.x > 30.9 || p.z < -20.9 || p.z > 30.9)return false;
+    if(p.x < -30.9 || p.x > 30.9 || p.z < (this.droneFloorY>0?-24:-20.9) || p.z > 30.9)return false;
     if(p.x>SHAFT_BOUNDS.minX-DRONE_RADIUS&&p.x<SHAFT_BOUNDS.maxX+DRONE_RADIUS&&p.z>SHAFT_BOUNDS.minZ-DRONE_RADIUS&&p.z<SHAFT_BOUNDS.maxZ+DRONE_RADIUS)return false;
-    if(this.droneFloorY>0 && this.getFloorHeightAt(p.x,p.z,this.droneFloorY)!==this.droneFloorY)return false;
+    if(this.droneFloorY>0 && Math.abs(this.getFloorHeightAt(p.x,p.z,this.droneFloorY)-this.droneFloorY)>.02)return false;
     return !this.collidesAt(p.x,p.z,DRONE_RADIUS,p.y-DRONE_HALF_HEIGHT,DRONE_HALF_HEIGHT*2,0);
   }
   private focusViewport():void {
@@ -884,7 +891,7 @@ export class CampusGameEngine {
     if(!this.inventory.some(i=>i.type==='scanner')){this.callbacks.onEventToast('Find the motion scanner in EE Lab.');return;}
     if(this.scanCooldown>0){this.callbacks.onEventToast('Scanner cooling down: '+Math.ceil(this.scanCooldown)+'s');return;}
     this.scanCooldown=12;this.audio.playClick();
-    const dist=Vector3.Distance(this.monsterPos,this.pos);
+    const dist=this.hunters.length?Vector3.Distance(this.monsterPos,this.pos):999;
     this.callbacks.onEventToast(dist<=28?'Motion detected · '+Math.round(dist)+'m · '+FLOORS[closestFloor(this.monsterPos.y)].label:'No motion detected within 28m.');
   }
   private updateSurveillance(dt:number):void {
@@ -898,7 +905,7 @@ export class CampusGameEngine {
       // Place the feed beyond the camera housing and glowing lens.
       eye.addInPlace(target.subtract(eye).normalize().scale(0.31));
     }else{
-      this.droneCharge=Math.max(0,this.droneCharge-dt);
+      if(this.mode!=='explore')this.droneCharge=Math.max(0,this.droneCharge-dt);
       if(this.droneCharge===0){this.closeSurveillance();this.callbacks.onEventToast('Drone battery depleted.');return;}
       if(!this.inputBlocked){
         const turn=(Number(this.keys.has('KeyL'))-Number(this.keys.has('KeyJ')))*dt*1.8;
@@ -962,8 +969,10 @@ export class CampusGameEngine {
   }
 
   private createSignTexture(scene: Scene, name: string, label: string, sub: string, bg: string, accent: string): DynamicTexture {
-    const tex = new DynamicTexture(name, { width: 512, height: 128 }, scene, true);
+    const scale=this.mobileDevice ? .5 : 1;
+    const tex = new DynamicTexture(name, { width: 512*scale, height: 128*scale }, scene, true);
     const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+    ctx.scale(scale,scale);
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, 512, 128);
     ctx.strokeStyle = accent;
@@ -972,10 +981,10 @@ export class CampusGameEngine {
     ctx.fillStyle = '#f1f5f9';
     ctx.font = 'bold 42px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(label, 256, 62);
+    ctx.fillText(label, 256, 62,484);
     ctx.fillStyle = accent;
     ctx.font = '600 24px monospace';
-    ctx.fillText(sub, 256, 100);
+    ctx.fillText(sub, 256, 100,484);
     tex.update();
     return tex;
   }
@@ -1088,7 +1097,8 @@ export class CampusGameEngine {
     for(const pz of [-8,0,8])for(const x of [-11,11])this.addWallBox(scene,'arcade_column_'+x+'_'+pz,x,2,pz,0.55,4,0.55,m.wallConcrete);
   }
 
-  private buildUpperStoreys(scene:Scene):void {
+  private builtLevels=new Set<number>();
+  private buildUpperStoreys(scene:Scene, level:number):void {
     const m=this.materials!;
     const b=BUILDING_BOUNDS,sh=SHAFT_BOUNDS;
     const slab=(id:string,x0:number,x1:number,z0:number,z1:number,y:number)=>{
@@ -1096,7 +1106,7 @@ export class CampusGameEngine {
       this.addWallBox(scene,id,(x0+x1)/2,y-0.12,(z0+z1)/2,x1-x0,0.24,z1-z0,m.floorConcrete,false);
     };
     const glass=(center:number,width=2.25):WallOpening=>({center,width,bottom:1.05,top:3.05,kind:'window'});
-    for(const f of FLOORS.slice(1)){
+    for(const f of [FLOORS[level]]){
       const y=f.y,prefix='level_'+f.index;
       // All deck slabs have a real open shaft, not a ceiling across the elevator.
       slab(prefix+'_west',b.minX,sh.minX,b.minZ,b.maxZ,y);
@@ -1106,20 +1116,28 @@ export class CampusGameEngine {
       const wall=(id:string,axis:'x'|'z',fixed:number,a:number,c:number,holes:WallOpening[]=[],mat=m.wallConcrete)=>{
         this.buildApertureWall(scene,prefix+'_'+id,axis,fixed,a,c,y,y+FLOOR_HEIGHT,mat,holes.map(o=>({...o,bottom:o.bottom+y,top:o.top+y})),0.26);
       };
-      wall('rear','x',b.minZ,b.minX,b.maxX,[glass(-7,2.4),glass(0,2.4),glass(9,1.5)]);
-      wall('west','z',b.minX,b.minZ,b.maxZ,[glass(-18.8,2.1),glass(-13.7,2.1)]);
-      wall('east','z',b.maxX,b.minZ,b.maxZ,[glass(-18.8,2.1),glass(-13.7,2.1)]);
-      // Terrace front is open to the courtyard with a parapet; upper halls have real windows.
-      if(f.index===1){
-        this.addWallBox(scene,prefix+'_parapet',(STAIR_BOUNDS.maxX+b.maxX)/2,y+0.6,b.maxZ,b.maxX-STAIR_BOUNDS.maxX,1.2,0.22,m.wallConcrete);
-        this.addWallBox(scene,prefix+'_parapet_small',(b.minX+STAIR_BOUNDS.minX)/2,y+0.6,b.maxZ,STAIR_BOUNDS.minX-b.minX,1.2,0.22,m.wallConcrete);
-      }else{
-        wall('court_front','x',b.maxZ,b.minX,b.maxX,[{center:(STAIR_BOUNDS.minX+STAIR_BOUNDS.maxX)/2,width:STAIR_BOUNDS.maxX-STAIR_BOUNDS.minX,bottom:0,top:3.3,kind:'arch'},glass(-2.1,2.9),glass(2.7,2.9),glass(7.8,2.9)]);
-      }
       const rooms=UPPER_ROOMS.filter(r=>r.floor===f.index);
-      wall('room_front','x',-16.7,b.minX,3.65,rooms.map(r=>({center:r.doorX,width:1.77,bottom:0,top:2.51,kind:'door'})),m.wallHall);
-      wall('room_divide','z',-3,b.minZ,-16.7,[],m.wallHall);
-      wall('room_end','z',3.65,b.minZ,-16.7,[],m.wallHall);
+      wall('rear','x',b.minZ,b.minX,b.maxX,rooms.map(r=>glass(r.doorX,2.6)));
+      for(const [side,x] of [['west',b.minX],['east',b.maxX]] as const)
+        wall(side,'z',x,b.minZ,b.maxZ,[glass(-20.5),glass(-13.7)]);
+      // Fully enclosed perimeter except the switchback landing. Debris is decorative.
+      wall('court_front','x',b.maxZ,b.minX,b.maxX,[
+        {center:(STAIR_BOUNDS.minX+STAIR_BOUNDS.maxX)/2,width:STAIR_BOUNDS.maxX-STAIR_BOUNDS.minX,bottom:0,top:3.3,kind:'arch'},
+        ...[-26,-20,-14,-2,4,10,16,22,27].map(x=>glass(x,2.65))]);
+      for(const [side,start,end] of [['west',b.minX,3.65],['east',8,b.maxX]] as const)
+        wall('room_front_'+side,'x',-16.7,start,end,rooms.filter(r=>r.doorX>start&&r.doorX<end)
+          .map(r=>({center:r.doorX,width:1.77,bottom:0,top:2.51,kind:'door'})),m.wallHall);
+      for(const x of [-20,-10.8,-3,3.65,8,19])wall('partition_'+x,'z',x,b.minZ,-16.7,[],m.wallHall);
+      wall('lift_back','x',sh.minZ-.15,3.65,8);
+      // Recessed chipped plaster, exposed concrete and fragments along the two end walls.
+      for(const side of [-1,1]){
+        const x=side*29.80;
+        for(let j=0;j<8;j++){
+          const h=.15+((f.index*7+j*13)%9)*.075;
+          this.addWallBox(scene,prefix+'_spall_'+side+'_'+j,x,y+h/2,-16.25+j*.33,.15,h,.33,m.generatorRust,false);
+          this.addWallBox(scene,prefix+'_chip_'+side+'_'+j,x-side*(.12+(j%3)*.14),y+.045,-16.35+j*.36,.15+j%2*.09,.09,.18,m.wallConcrete,false);
+        }
+      }
       // Real interior furniture on every upper level; preserve clear door and lift corridors.
       for(const r of rooms){
         const cx=(r.minX+r.maxX)/2;
@@ -1134,8 +1152,9 @@ export class CampusGameEngine {
         const sign=MeshBuilder.CreatePlane(prefix+'_room_sign_'+r.id,{width:2.4,height:0.35},scene);
         sign.position.set(r.doorX,y+2.8,-16.53);sign.rotation.y=Math.PI;sign.material=signMat;
       }
-      for(const x of [-7,0,7]){
+      for(const x of [-23,-14,-7,0,7,15,24]){
         const fixture=this.addWallBox(scene,prefix+'_tube_'+x,x,y+3.55,-14.4,1.4,0.08,0.22,m.doorMetal,false);
+        if(this.mobileDevice||Math.abs(x)>10)continue;
         const light=new PointLight(prefix+'_light_'+x,new Vector3(x,y+3.3,-14.4),scene);
         light.diffuse=Color3.FromHexString(f.index===3?'#b9c9dd':'#d9c7a9');
         light.intensity=0.8;light.range=9;
@@ -1145,8 +1164,8 @@ export class CampusGameEngine {
       for(const x of [-10.55,10.55])this.addWallBox(scene,prefix+'_column_'+x,x,y+FLOOR_HEIGHT/2,-11.18,0.46,FLOOR_HEIGHT,0.46,m.wallConcrete);
     }
     // Cap the tower with roof and an exterior concrete band at each level.
-    slab('academic_roof',b.minX,b.maxX,b.minZ,b.maxZ,FLOORS[3].y+FLOOR_HEIGHT);
-    for(const f of FLOORS.slice(1))this.addWallBox(scene,'facade_band_'+f.index,0,f.y-0.18,b.maxZ,21.8,0.32,0.35,m.wallConcrete,false);
+    if(level===TOP_FLOOR)slab('academic_roof',b.minX,b.maxX,b.minZ,b.maxZ,FLOORS[TOP_FLOOR].y+FLOOR_HEIGHT);
+    for(const f of [FLOORS[level]])this.addWallBox(scene,'facade_band_'+f.index,0,f.y-0.18,b.maxZ,60,0.32,0.35,m.wallConcrete,false);
   }
 
   private buildElevatorAndTerrace(scene: Scene): void {
@@ -1222,10 +1241,10 @@ export class CampusGameEngine {
     elevConsoleMat.emissiveColor = Color3.FromHexString('#ffffff').scale(0.55);
     this.customAssets.push(elevDoorLeftMat, elevDoorRightMat, elevWallPanelMat, elevConsoleMat);
 
-    this.buildUpperStoreys(scene);
+
 
     // --- VERTICAL ELEVATOR SHAFT FRAME (spans Ground y=0 -> Upper Ceiling y=7.8) ---
-    const shaftH = FLOORS[3].y + FLOOR_HEIGHT;
+    const shaftH = FLOORS[TOP_FLOOR].y + FLOOR_HEIGHT;
     // Left, Right, Back solid shaft walls (both floors)
     const addShaftWall = (id: string, x: number, z: number, w: number, d: number) => {
       const wall = MeshBuilder.CreateBox(`elev_shaft_${id}`, { width: w, height: shaftH, depth: d }, scene);
@@ -1259,7 +1278,7 @@ export class CampusGameEngine {
       cable.freezeWorldMatrix();
     }
 
-    // Front portal jambs + floor door headers + sliding landing doors + call buttons on G & 2F
+    // Front portal jambs + floor door headers + sliding landing doors + call buttons on every floor
     for (const floor of FLOORS) {
       const fl = floor.index;
       const baseY = floor.y;
@@ -1392,7 +1411,7 @@ export class CampusGameEngine {
       const jamb=MeshBuilder.CreateBox('elev_cab_front_'+side,{width:jambW,height:ec.height-0.12,depth:0.08},scene);
       jamb.parent=cab;jamb.position.set(side*(ec.doorWidth/2+jambW/2),(ec.height-0.12)/2,ec.depth/2-0.05);jamb.material=steelDark;
     }
-    const floorPanelTex=this.createSignTexture(scene,'lift_floor_guide','G   2F   3F   4F','SELECT FLOOR · 1–4','#101417','#f2c178');
+    const floorPanelTex=this.createSignTexture(scene,'lift_floor_guide','G   —   24F','SELECT DESTINATION','#101417','#f2c178');
     const floorPanelMat=new PBRMaterial('lift_floor_guide_mat',scene);
     floorPanelMat.albedoTexture=floorPanelTex;floorPanelMat.emissiveTexture=floorPanelTex;floorPanelMat.emissiveColor=Color3.White().scale(0.65);
     const floorGuide=MeshBuilder.CreatePlane('lift_floor_guide',{width:1.45,height:0.42},scene);
@@ -1453,10 +1472,58 @@ export class CampusGameEngine {
     this.elevatorCabDoors = { left: cLeft, right: cRight };
   }
 
-  private buildCourtyardStaircase(scene: Scene): void {
+  // Generate adjacent storeys as the player climbs or changes CCTV feeds.
+  // Index fixed architecture only. Riders, actors and tools can change levels.
+  private meshLevels=new WeakMap<Scene['meshes'][number],number>();
+  private installFloorCulling(scene:Scene){
+    for(const mesh of scene.meshes){
+      if((this.elevatorCab&&mesh.isDescendantOf(this.elevatorCab))||(this.droneVisual&&mesh.isDescendantOf(this.droneVisual)))continue;
+      mesh.computeWorldMatrix(true);
+      const box=mesh.getBoundingInfo().boundingBox;
+      if(box.extendSizeWorld.y<FLOOR_HEIGHT)this.meshLevels.set(mesh,Math.floor((box.centerWorld.y+.25)/FLOOR_HEIGHT));
+    }
+    let last=-99,cache={data:[] as Scene['meshes'],length:0};
+    const invalidate=()=>{last=-99;};
+    scene.onNewMeshAddedObservable.add(invalidate);
+    scene.onMeshRemovedObservable.add(invalidate);
+    scene.getActiveMeshCandidates=()=>{
+      const level=closestFloor((this.camera?.position.y??0)-1.55);
+      if(level!==last){
+        const data=scene.meshes.filter(mesh=>Math.abs((this.meshLevels.get(mesh)??level)-level)<=1);
+        cache={data,length:data.length};
+        last=level;
+      }
+      return cache;
+    };
+  }
+  private ensureLevels(level:number):void {
+    const scene=this.scene;
+    if(!scene||!this.materials?.floorConcrete)return;
+    for(const index of [level,level+1,level-1]){
+      if(!isFloorIndex(index)||this.builtLevels.has(index))continue;
+      this.builtLevels.add(index);
+      const first=this.staticArchitecture.length,start=scene.meshes.length;
+      if(index>0)this.buildUpperStoreys(scene,index);
+      this.buildCourtyardStaircase(scene,index);
+      if(this.renderReady){
+        for(const mesh of scene.meshes.slice(start))this.meshLevels.set(mesh,index);
+        const parts=batchStaticArchitecture(this.staticArchitecture.splice(first));
+        for(const mesh of parts){
+          this.meshLevels.set(mesh,index);
+          this.staticArchitecture.push(mesh);
+          if(mesh.material instanceof PBRMaterial&&mesh.material.alpha===1&&!mesh.material.needAlphaBlending())
+            this.originalArchitectureMaterials.set(mesh,mesh.material);
+        }
+        this.applyRenderTier();
+      }
+    }
+  }
+  private renderReady=false;
+  private buildCourtyardStaircase(scene: Scene,level:number): void {
     const m=this.materials!;
     const rail=m.doorMetal;
     for(const f of STAIR_FLIGHTS){
+      if(!f.id.startsWith(level+'_'))continue;
       const dz=(f.toZ-f.fromZ)/STAIR_STEPS,dy=(f.toY-f.fromY)/STAIR_STEPS;
       for(let i=0;i<STAIR_STEPS;i++){
         const z=f.fromZ+(i+0.5)*dz, y=f.fromY+(i+1)*dy;
@@ -1480,25 +1547,27 @@ export class CampusGameEngine {
       }
     }
     for(const l of STAIR_LANDINGS){
+      if(!l.id.endsWith('_'+level))continue;
       const cx=(l.minX+l.maxX)/2,cz=(l.minZ+l.maxZ)/2,w=l.maxX-l.minX,d=l.maxZ-l.minZ;
       this.addWallBox(scene,'stair_landing_'+l.id,cx,l.y-0.13,cz,w,0.26,d,m.floorConcrete,false);
       if(l.y>0.1){
         for(const side of [-1,1])this.addWallBox(scene,'stair_landing_'+l.id+'_side_'+side,cx+side*w/2,l.y+0.56,cz,0.10,1.12,d,rail);
         if(l.id.startsWith('mid'))this.addWallBox(scene,'stair_landing_'+l.id+'_end',cx,l.y+0.56,l.maxZ,w,1.12,0.10,rail);
         // At the top floor only the inbound return flight is needed. Seal the unused lane.
-        if(l.id==='deck_3')this.addWallBox(scene,'stair_top_guard',-9.4,l.y+0.56,l.maxZ,2.5,1.12,0.10,rail);
+        if(l.id==='deck_'+TOP_FLOOR)this.addWallBox(scene,'stair_top_guard',-9.4,l.y+0.56,l.maxZ,2.5,1.12,0.10,rail);
       }
     }
     // Reinforced columns stay outside the actual stair lanes.
-    for(const x of [STAIR_BOUNDS.minX-0.1,STAIR_BOUNDS.maxX+0.1]){
-      this.addWallBox(scene,'stair_tower_col_'+x,x,7,STAIR_BOUNDS.maxZ,0.24,14,0.24,m.wallConcrete);
+    if(level===0)for(const x of [STAIR_BOUNDS.minX-0.1,STAIR_BOUNDS.maxX+0.1]){
+      this.addWallBox(scene,'stair_tower_col_'+x,x,FLOORS[TOP_FLOOR].y/2,STAIR_BOUNDS.maxZ,0.24,FLOORS[TOP_FLOOR].y,0.24,m.wallConcrete);
     }
-    for(const f of FLOORS){
-      const tex=this.createSignTexture(scene,'stair_sign_'+f.index,f.label+' · STAIRWELL','G / 2F / 3F / 4F','#13171d','#38bdf8');
+    for(const f of [FLOORS[level]]){
+      const tex=this.createSignTexture(scene,'stair_sign_'+f.index,f.label+' · STAIRWELL','G — 24F','#13171d','#38bdf8');
       const mat=new PBRMaterial('stair_signmat_'+f.index,scene);
       mat.albedoTexture=tex;mat.emissiveTexture=tex;mat.emissiveColor=Color3.White().scale(0.5);
       const sign=MeshBuilder.CreatePlane('stair_label_'+f.index,{width:2.1,height:0.4},scene);
       sign.position.set(-8.2,f.y+2.7,-10.8);sign.rotation.y=Math.PI;sign.material=mat;
+      if(this.mobileDevice)continue;
       const light=new PointLight('stair_light_'+f.index,new Vector3(-8.1,f.y+2.7,-8.7),scene);
       light.diffuse=Color3.FromHexString('#e6bc84'); light.intensity=0.8; light.range=7.5;
       this.zoneLights.push({light,baseIntensity:0.8,flicker:true,indoor:false,phase:f.index});
@@ -2073,7 +2142,7 @@ export class CampusGameEngine {
     if (this.hemiLight) {
       this.hemiLight.diffuse.set(lite ? 0.62 : 0.32, lite ? 0.68 : 0.39, lite ? 0.75 : 0.5);
       this.hemiLight.groundColor.set(lite ? 0.32 : 0.14, lite ? 0.34 : 0.13, lite ? 0.37 : 0.12);
-      if (lite) this.hemiLight.intensity = 1.1;
+      if (lite) this.hemiLight.intensity = this.isBlackout() ? .12 : 1.1;
     }
     if (lite) {
       for (const light of scene.lights) if (light instanceof PointLight) light.setEnabled(false);
@@ -2164,7 +2233,7 @@ export class CampusGameEngine {
     const zone = resolveZoneName(this.pos.x, this.pos.y, this.pos.z);
     const outdoor =
       mode === 'menu' || zone === 'Outdoor Courtyard' || zone === '2nd Floor Courtyard Terrace';
-    const monsterDistance = Vector3.Distance(this.monsterPos,this.pos);
+    const monsterDistance = this.hunters.length ? Vector3.Distance(this.monsterPos,this.pos) : 999;
     this.audio.setSceneState({
       mode,
       outdoor,
@@ -2178,7 +2247,8 @@ export class CampusGameEngine {
     });
   }
 
-  public startSolo(difficulty: DifficultyLevel = 'normal'): void {
+  public startSolo(difficulty: DifficultyLevel = 'normal',mode:SoloMode='survival'): void {
+    this.mode=mode;
     this.isMenuOrbit = false;
     this.unsubMp?.();
     this.unsubMp = null;
@@ -2193,7 +2263,13 @@ export class CampusGameEngine {
     this.audio.unlock();
     this.syncAudioState();
     this.audio.playSchoolBell(0.7);
-    this.callbacks.onEventToast('Midnight bell rings. Find 3 access cards, 2 fuses, and restore power.');
+    if(mode==='explore'){
+      this.powerRestored=true;this.securityUnlocked=true;this.circuitSolved=true;
+      this.audio.setPowerHum(true);
+      for(const d of this.doors.values())d.locked=false;
+      for(const item of WORLD_ITEMS.filter(i=>i.type==='drone'||i.type==='scanner'))this.collectItem(item);
+    }
+    this.callbacks.onEventToast(mode==='explore'?'Free Explore · Power on · Tools ready':mode==='practice'?'Practice · No monsters · Restore power':'Blackout · Find cards and fuses');
   }
 
   public startMultiplayer(
@@ -2202,6 +2278,7 @@ export class CampusGameEngine {
     initialRoom: RoomSnapshot,
   ): void {
     this.isMenuOrbit = false;
+    this.mode='survival';
     this.isMultiplayer = true;
     this.multiplayer = client;
     this.voice = voice;
@@ -2243,6 +2320,7 @@ export class CampusGameEngine {
     this.paused = false;
     this.clearInput();
     this.isMenuOrbit = true;
+    this.otherRig?.root.setEnabled(false);
     this.isMultiplayer = false;
     this.multiplayer = null;
     this.voice = null;
@@ -2290,6 +2368,7 @@ export class CampusGameEngine {
   };
 
   private resetMatchState(): void {
+    this.lastBlackout=null;
     this.closeSurveillance();
     this.droneCharge=DRONE_SECONDS;this.cameraIndex=0;this.scanCooldown=0;
     this.clearInput();
@@ -2297,8 +2376,8 @@ export class CampusGameEngine {
     this.escaped = false;
     this.escapeRetrySec = 0;
     this.grounded = true;
-    this.attackCooldown = 0;
-    this.monsterTimer = 0;
+
+
     this.monsterYaw = 0;
     this.hudEmitTimer = 0.1;
     this.audio.setPowerHum(false);
@@ -2330,9 +2409,11 @@ export class CampusGameEngine {
     this.monsterPos.set(STATION_POSITIONS.wardenSpawn.x, 0, STATION_POSITIONS.wardenSpawn.z);
     this.wardenRig?.root.position.copyFrom(this.monsterPos);
     this.monsterState = 'patrol';
-    this.monsterWpIdx = 6;
-    this.navigator = new WardenNavigator();
-    this.lastInvestigate = null;
+    this.hunters=this.mode==='survival'?createHunters():[];
+    this.wardenRig?.root.setEnabled(this.hunters.length>0);
+    this.otherRig?.root.setEnabled(false);
+    this.rigOwners=new WeakMap();
+
     this.jumpscareCooldown = 0;
     this.jumpscareArmed = true;
     this.jumpscareShakeTimer = 0;
@@ -2358,6 +2439,7 @@ export class CampusGameEngine {
   }
 
   private applyRoomSnapshot(state: RoomSnapshot): void {
+    if(state.hunters)this.hunters=state.hunters;
     if(state.lift) this.applyLift(state.lift);
     const me = state.players.find((p) => p.id === this.multiplayer?.playerId);
     if (me) {
@@ -2432,6 +2514,7 @@ export class CampusGameEngine {
   }
 
   private applyTickSnapshot(msg: Record<string, unknown>): void {
+    if(Array.isArray(msg.hunters))this.hunters=msg.hunters as NetMonsterState[];
     if(msg.lift) this.applyLift(msg.lift as LiftState);
     const monster = msg.monster as { x: number; y: number; z: number; yaw: number; state: MonsterAIState } | undefined;
     if (monster) {
@@ -2599,7 +2682,7 @@ export class CampusGameEngine {
     if(this.surveillance==='cctv')return {prompt:'[E] Next camera · [R] Exit CCTV',action:()=>this.selectCamera(this.cameraIndex+1)};
     if(this.surveillance==='drone')return null;
     if(this.isPlayerInElevatorCab()){
-      return {prompt:this.lift.phase==='idle'?'[E] Next floor · 1–4 Select floor': 'Lift '+this.lift.phase+' · '+FLOORS[this.lift.target].label,action:()=>this.selectElevatorFloor(((this.lift.floor+1)%4) as FloorIndex)};
+      return {prompt:this.lift.phase==='idle'?'[E] Next floor · Select destination': 'Lift '+this.lift.phase+' · '+FLOORS[this.lift.target].label,action:()=>this.selectElevatorFloor(((this.lift.floor+1)%FLOORS.length) as FloorIndex)};
     }
     for(const f of FLOORS) if(nearLiftCall(this.pos,f.index)){
       if(this.lift.phase!=='idle') return {prompt:'Lift busy · '+FLOORS[this.lift.target].label,action:()=>{}};
@@ -2823,6 +2906,7 @@ export class CampusGameEngine {
   }
 
   private computeObjectives(): ObjectiveState[] {
+    if(this.mode==='explore')return [];
     const cards = ['item_card_eng', 'item_card_lab', 'item_card_admin'].filter((id) =>
       this.collectedItemIds.has(id),
     ).length;
@@ -2849,6 +2933,7 @@ export class CampusGameEngine {
   private isPlayerInElevatorCab():boolean {return inLiftCab(this.pos,this.lift.y);}
   public selectElevatorFloor(target:FloorIndex):void {
     if(!this.active||this.paused||this.incapacitated||this.escaped||!this.isPlayerInElevatorCab()||!isFloorIndex(target))return;
+    if(inLiftThreshold(this.pos,this.lift.floor)){this.callbacks.onEventToast('Step farther inside the lift.');return;}
     this.requestElevatorMove(target,'ride');
   }
   private requestElevatorMove(target:FloorIndex,mode:'call'|'ride'):void {
@@ -2860,6 +2945,7 @@ export class CampusGameEngine {
     const previous=this.lift;
     const riding=this.isPlayerInElevatorCab();
     this.lift=next;
+    if(riding&&next.phase==='closing'&&previous.phase!=='closing')this.ensureLevels(next.target);
     if(riding&&next.y!==previous.y){this.pos.y=next.y;this.velY=0;this.grounded=true;}
     if(this.elevatorCab)this.elevatorCab.position.y=next.y;
     if(previous.phase!==next.phase){
@@ -2991,94 +3077,70 @@ export class CampusGameEngine {
   }
 
   private stepSoloMonster(dt: number, moving: boolean): void {
-    const mul = this.difficulty === 'nightmare' ? 1.38 : this.difficulty === 'hard' ? 1.18 : 1.0;
-    const dx = this.pos.x - this.monsterPos.x;
-    const dz = this.pos.z - this.monsterPos.z;
-    const dist = Math.hypot(dx, dz);
-    const hiding = Boolean(this.hidingSpotId);
-    const sightRange = (this.flashlightOn ? 15.5 : 8.5) * mul;
-    const heardRange = this.sprinting ? 19 : moving ? (this.crouching ? 3 : 8.5) : 0;
-    const sameFloor = Math.abs(this.pos.y - this.monsterPos.y) < 2.2;
-    const visible = sameFloor && dist < sightRange && !this.segmentIntersectsCollider(this.monsterPos.x, this.monsterPos.z, this.pos.x, this.pos.z, this.pos.y + 1.2);
+    if(!this.hunters.length)return;
+    stepHunters(this.hunters,[{id:'solo',x:this.pos.x,y:this.pos.y,z:this.pos.z,moving,
+      hiding:Boolean(this.hidingSpotId),incapacitated:this.incapacitated,sprinting:this.sprinting,
+      crouching:this.crouching,flashlightOn:this.flashlightOn&&!this.surveillance}],this.doors,dt,this.difficulty,()=>{
+      if(!this.active)return;
+      this.health=Math.max(0,this.health-34);
+      this.sanity=Math.max(0,this.sanity-18);
+      this.audio.playScareSting(this.settings.reducedJumpscare);
+      if(this.settings.vibration&&navigator.vibrate)navigator.vibrate([120,40,120]);
+      if(!this.health){
+        this.incapacitated=true;this.active=false;this.closeSurveillance();
+        const objectives=this.computeObjectives();
+        this.callbacks.onGameEnd('defeat',{durationSec:Math.round(this.elapsedSec),objectivesCompleted:objectives.filter(o=>o.completed).length,totalObjectives:objectives.length,playersCount:1});
+      }else this.callbacks.onEventToast('Hit! Move away while it retreats.');
+    });
+  }
 
-    let tx = this.monsterPos.x;
-    let tz = this.monsterPos.z;
-    let speed = 2.35 * mul;
-
-    if (!hiding && visible && dist < sightRange) {
-      this.monsterState = 'chase';
-      this.lastInvestigate = { x: this.pos.x, z: this.pos.z };
-      this.monsterTimer = 4.2;
-      tx = this.pos.x;
-      tz = this.pos.z;
-      speed = 4.35 * mul;
-      if (dist < 1.3 && Math.abs(this.pos.y - this.monsterPos.y) < 2.2 && this.attackCooldown <= 0) {
-        this.attackCooldown = 2.6;
-        this.health = Math.max(0, this.health - 34);
-        this.sanity = Math.max(0, this.sanity - 18);
-        this.audio.playScareSting(this.settings.reducedJumpscare);
-        if (this.settings.vibration && navigator.vibrate) navigator.vibrate([120, 40, 120]);
-        if (this.health <= 0) {
-          this.incapacitated = true;
-          this.active = false;
-          const objs = this.computeObjectives();
-          this.closeSurveillance();
-          this.callbacks.onGameEnd('defeat', {
-            durationSec: Math.round(this.elapsedSec),
-            objectivesCompleted: objs.filter((o) => o.completed).length,
-            totalObjectives: objs.length,
-            playersCount: 1,
-          });
-          return;
-        }
-        this.callbacks.onEventToast('The Warden struck you! Break line of sight and hide.');
+  private updateHunters(dt:number):void {
+    if(!this.camera||!this.wardenRig)return;
+    const floor=closestFloor(this.camera.position.y-1.5);
+    const ids=floor===0?[0,1]:[floor+1];
+    for(let slot=0;slot<2;slot++){
+      const id=ids[slot],h=this.hunters[id];
+      let rig=slot===0?this.wardenRig:this.otherRig;
+      if(!h||Math.hypot(h.x-this.camera.position.x,h.z-this.camera.position.z)>this.camera.maxZ){
+        if(rig?.root.isEnabled())rig.root.setEnabled(false);
+        continue;
       }
-    } else if (!hiding && sameFloor && dist < heardRange) {
-      this.monsterState = 'investigate';
-      this.lastInvestigate = { x: this.pos.x, z: this.pos.z };
-      this.monsterTimer = 4.6;
-      tx = this.pos.x;
-      tz = this.pos.z;
-      speed = 3.1 * mul;
-    } else if (this.lastInvestigate && this.monsterTimer > 0) {
-      this.monsterTimer -= dt;
-      this.monsterState = this.monsterTimer < 2 ? 'search' : 'investigate';
-      tx = this.lastInvestigate.x;
-      tz = this.lastInvestigate.z;
-      speed = 2.65 * mul;
-      if (this.monsterTimer <= 0) {
-        this.lastInvestigate = null;
-        this.monsterState = 'patrol';
+      if(!rig){
+        rig=this.otherRig=buildWardenRig(this.scene!);
+        rig.root.scaling.set(1.08,.88,1.08);
       }
-    } else {
-      this.monsterState = 'patrol';
-      const wp = PATROL_WAYPOINTS[this.monsterWpIdx % PATROL_WAYPOINTS.length];
-      tx = wp.x;
-      tz = wp.z;
-      if (Math.hypot(tx - this.monsterPos.x, tz - this.monsterPos.z) < 1.2) {
-        this.monsterWpIdx = (this.monsterWpIdx + 1) % PATROL_WAYPOINTS.length;
+      const p=rig.root.position;
+      if(this.rigOwners.get(rig)!==id||!rig.root.isEnabled()){
+        p.set(h.x,h.y,h.z);this.rigOwners.set(rig,id);rig.root.setEnabled(true);
       }
-    }
-
-    if (this.attackCooldown > 0) this.attackCooldown -= dt;
-    const stepDx = tx - this.monsterPos.x;
-    const stepDz = tz - this.monsterPos.z;
-    const stepDist = Math.hypot(stepDx, stepDz);
-    if (stepDist > 0.15) {
-      const move = Math.min(stepDist, speed * dt);
-      const x=this.monsterPos.x,z=this.monsterPos.z;
-      if(this.navigator.move(this.monsterPos,{x:tx,z:tz},move,dt,this.doors)){
-        this.monsterYaw=Math.atan2(this.monsterPos.x-x,this.monsterPos.z-z);
-      }else if(this.monsterState==='patrol'){
-        this.monsterWpIdx=(this.monsterWpIdx+1)%PATROL_WAYPOINTS.length;
-      }
+      const k=this.isMultiplayer?Math.min(1,dt*10):1;
+      const speed=Math.hypot(h.x-p.x,h.z-p.z)*k/Math.max(dt,.001);
+      p.x+=(h.x-p.x)*k;p.z+=(h.z-p.z)*k;p.y=h.y;
+      rig.root.rotation.y=h.yaw;rig.animate(dt,h.state,speed);
     }
   }
 
+  private fixtures=new Map<PBRMaterial,Color3>();
+  private lastBlackout:boolean|null=null;
+  private isBlackout(){return this.active&&!this.isMenuOrbit&&!this.powerRestored;}
   private updateAtmosphere(dt: number): void {
+    const dark=this.isBlackout();
+    if(dark!==this.lastBlackout){
+      this.lastBlackout=dark;
+      this.lightCullTimer=0;
+      if(this.scene)this.scene.ambientColor=dark?new Color3(.008,.01,.018):new Color3(.14,.16,.2);
+      if(this.hemiLight)this.hemiLight.intensity=dark ? .12 : this.liteMode() ? 1.1 : .8;
+      for(const [material,color] of this.fixtures){
+        material.emissiveColor=dark?Color3.Black():color;
+        const lite=this.liteMaterials.get(material);
+        if(lite)lite.emissiveColor=material.emissiveColor;
+      }
+      for(const tv of this.tvStaticLights)tv.light.intensity=dark?0:.44;
+    }
     // Flickering fluorescent corridor lights
     const t = performance.now() / 1000;
     for (const zl of this.zoneLights) {
+      if(dark){zl.light.intensity=0;continue;}
       if (this.liteMode()) break;
       const powerBoost = this.powerRestored ? 1.38 : 0.72;
       if (zl.flicker && !this.powerRestored && !this.settings.reducedFlashing) {
@@ -3102,7 +3164,7 @@ export class CampusGameEngine {
       this.lightningFlash = Math.max(0, this.lightningFlash - dt * 2.4);
     }
     if (this.moonLight) {
-      this.moonLight.intensity = 0.42 + this.lightningFlash * 2.2;
+      this.moonLight.intensity = dark ? .035+this.lightningFlash*.25 : .42+this.lightningFlash*2.2;
     }
 
     // Periodic eerie distant school bell
@@ -3150,7 +3212,7 @@ export class CampusGameEngine {
     }
 
     // Flickering broken CRT TV static lights
-    if (!this.settings.reducedFlashing && !this.liteMode()) {
+    if (!dark && !this.settings.reducedFlashing && !this.liteMode()) {
       for (const tv of this.tvStaticLights) {
         const w = Math.sin(t * 17 + tv.phase) * Math.sin(t * 29 + tv.phase * 1.7);
         tv.light.intensity = w > 0.65 ? 0.85 : w < -0.5 ? 0.18 : 0.44;
@@ -3180,7 +3242,7 @@ export class CampusGameEngine {
         }
         const wp = lt.getAbsolutePosition();
         const dSq = Vector3.DistanceSquared(camPos, wp);
-        if (dSq > maxDistSq) {
+        if (lt.intensity===0 || Math.abs(wp.y-camPos.y)>4.25 || dSq > maxDistSq) {
           lt.setEnabled(false);
         } else {
           candidates.push({ light: lt, distSq: dSq });
@@ -3227,7 +3289,7 @@ export class CampusGameEngine {
       0.058 - dread * 0.03,
     );
     if (this.hemiLight) {
-      const targetHemi = this.liteMode() ? 1.1 - dread * 0.10 : 0.55 - dread * 0.21;
+      const targetHemi = this.isBlackout() ? .12 : this.liteMode() ? 1.1 - dread * 0.10 : .8 - dread * .21;
       this.hemiLight.intensity += (targetHemi - this.hemiLight.intensity) * Math.min(1, dt * 2.5);
     }
 
@@ -3264,6 +3326,10 @@ export class CampusGameEngine {
   }
 
   private update(dt: number): void {
+    if(this.active){
+      const level=this.surveillance==='cctv'?CAMERA_FEEDS[this.cameraIndex].floor:closestFloor(this.pos.y);
+      if(!this.liftLockedIn()||this.surveillance)this.ensureLevels(level);
+    }
     this.updateAtmosphere(dt);
 
     // Track real FPS
@@ -3378,7 +3444,7 @@ export class CampusGameEngine {
     }
 
     // Flashlight battery drain & low flicker
-    if (this.flashlightOn && !this.surveillance) {
+    if (this.flashlightOn && !this.surveillance && this.mode!=='explore') {
       this.battery = Math.max(0, this.battery - dt * 0.9);
       if (this.battery <= 0) this.flashlightOn = false;
     }
@@ -3388,9 +3454,16 @@ export class CampusGameEngine {
       this.stepSoloMonster(dt, moving);
       if (!this.active) return;
     }
+    let nearest=Infinity;
+    this.monsterState='idle';
+    for(const h of this.hunters){
+      if(Math.abs(h.y-this.pos.y)>2.2)continue;
+      const d=Math.hypot(h.x-this.pos.x,h.z-this.pos.z);
+      if(d<nearest){nearest=d;this.monsterPos.set(h.x,h.y,h.z);this.monsterState=h.state;}
+    }
     const mdx = this.monsterPos.x - this.pos.x;
     const mdz = this.monsterPos.z - this.pos.z;
-    const monsterDist = Math.hypot(mdx, mdz, this.monsterPos.y-this.pos.y);
+    const monsterDist = nearest===Infinity ? 999 : Math.hypot(mdx, mdz, this.monsterPos.y-this.pos.y);
     if (monsterDist < 12 && !this.hidingSpotId && Math.abs(this.pos.y-this.monsterPos.y)<2.2 && !this.segmentIntersectsCollider(this.pos.x,this.pos.z,this.monsterPos.x,this.monsterPos.z,this.pos.y+1.2)) this.sanity = Math.max(0, this.sanity - dt * 3.2);
     else if (this.flashlightOn || this.powerRestored) this.sanity = Math.min(100, this.sanity + dt * 1.4);
 
@@ -3437,7 +3510,7 @@ export class CampusGameEngine {
 
     // Relative stereo bearing angle for directional Warden footsteps
     const relAngle = Math.atan2(mdx, mdz) - this.yaw;
-    this.audio.playMonsterProximity(
+    if(this.hunters.length)this.audio.playMonsterProximity(
       monsterDist,
       this.monsterState === 'chase',
       relAngle,
@@ -3452,7 +3525,7 @@ export class CampusGameEngine {
     }
 
     // Escape check
-    if (this.exitUnlocked && atEmergencyExit(this.pos) && !this.incapacitated && !this.escaped) {
+    if (this.mode!=='explore' && this.exitUnlocked && atEmergencyExit(this.pos) && !this.incapacitated && !this.escaped) {
       if (this.isMultiplayer) {
         this.escapeRetrySec -= dt;
         if (this.escapeRetrySec <= 0 && this.multiplayer?.connected) {
@@ -3533,28 +3606,13 @@ export class CampusGameEngine {
               ? 1
               : 0.15
             : 1;
-        this.flashlight.intensity = this.flashlightOn ? 3.8 * lowBatFlicker * scareFlicker : 0;
+        this.flashlight.intensity = this.flashlightOn ? (this.isBlackout()?6.5:3.5) * lowBatFlicker * scareFlicker : 0;
       }
     }
 
     this.updateSurveillance(dt);
 
-    // Update Warden mesh
-    if (this.wardenRig && this.camera) {
-      const drawWarden=!this.liteMode() || Vector3.DistanceSquared(this.camera.position,this.monsterPos)<this.camera.maxZ**2;
-      if(this.wardenRig.root.isEnabled()!==drawWarden){
-        this.wardenRig.root.setEnabled(drawWarden);
-        if(drawWarden)this.wardenRig.root.position.copyFrom(this.monsterPos);
-      }
-    }
-    if (this.wardenRig?.root.isEnabled()) {
-      const oldX=this.wardenRig.root.position.x,oldZ=this.wardenRig.root.position.z;
-      this.wardenRig.root.position.y+=(this.monsterPos.y-this.wardenRig.root.position.y)*Math.min(1,dt*9);
-      this.wardenRig.root.position.x += (this.monsterPos.x - this.wardenRig.root.position.x) * Math.min(1, dt * 9);
-      this.wardenRig.root.position.z += (this.monsterPos.z - this.wardenRig.root.position.z) * Math.min(1, dt * 9);
-      this.wardenRig.root.rotation.y = this.monsterYaw;
-      this.wardenRig.animate(dt, this.monsterState, Math.hypot(this.wardenRig.root.position.x-oldX,this.wardenRig.root.position.z-oldZ)/Math.max(dt,0.001));
-    }
+    this.updateHunters(dt);
 
     // Update remote connected classmates
     for (const peer of this.remotePeers.values()) {
@@ -3610,6 +3668,7 @@ export class CampusGameEngine {
 
     // Throttled HUD callback (~7Hz on low-end, 10Hz otherwise) to prevent React stutter
     this.hudEmitTimer += dt;
+    if(this.isPlayerInElevatorCab()&&this.lift.phase==='idle'&&typeof document!=='undefined'&&document.pointerLockElement===this.canvas)document.exitPointerLock?.();
     const hudInterval = this.liteMode() ? 0.18 : this.settings.graphics === 'low' ? 0.14 : 0.1;
     if (this.hudEmitTimer >= hudInterval) {
       this.hudEmitTimer = 0;
@@ -3680,6 +3739,7 @@ export class CampusGameEngine {
     this.audio.dispose();
     this.selfRig?.dispose();
     this.wardenRig?.dispose();
+    this.otherRig?.dispose();
     for (const peer of this.remotePeers.values()) {
       peer.rig.dispose();
       peer.spot.dispose();

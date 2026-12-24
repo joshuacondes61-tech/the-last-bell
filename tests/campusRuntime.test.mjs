@@ -23,7 +23,7 @@ test('walls and closed doors stop chase, thin barriers stop sight, and an open d
 });
 
 test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and reset',async t=>{
-  const {CampusGameEngine,DEFAULT_SETTINGS,NullEngine,Scene,FreeCamera,Vector3,PBRMaterial,batchStaticArchitecture}=await tsImport('./performanceHarness.ts',import.meta.url);
+  const {CampusGameEngine,DEFAULT_SETTINGS,NullEngine,Scene,HemisphericLight,SpotLight,FreeCamera,Vector3,PBRMaterial,batchStaticArchitecture}=await tsImport('./performanceHarness.ts',import.meta.url);
   const engine=new NullEngine(),scene=new Scene(engine);
   const game=new CampusGameEngine({focus(){}},DEFAULT_SETTINGS,{},null,{onEventToast(){},onGameEnd(){},onHudUpdate(){}});
   const context=new Proxy({}, {get:()=>()=>{}});
@@ -38,6 +38,7 @@ test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and
   const fixed=scene.meshes.filter(m=>m.isWorldMatrixFrozen&&!m.parent&&!m.getChildren().length);
   const batches=batchStaticArchitecture(fixed);
   assert.ok(batches.length<fixed.length/2);
+  game.staticArchitecture=batches;game.renderReady=true;game.installFloorCulling(scene);
   game.active=true;game.isMenuOrbit=false;game.isMultiplayer=true;
   const walk=(x,z)=>{
     const count=Math.ceil(Math.hypot(x-game.pos.x,z-game.pos.z)/.15);
@@ -51,12 +52,12 @@ test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and
   };
   await t.test('climb and descend the assembled west stairwell with the real player controller',()=>{
     game.pos.set(-9.4,0,-10);
-    for(let f=1;f<=3;f++){
+    for(let f=1;f<FLOORS.length;f++){
       walk(-9.4,-2.7);walk(-6.7,-2.7);walk(-6.7,-10.1);walk(-6.7,-12.1);
       assert.ok(Math.abs(game.pos.y-FLOORS[f].y)<.01);
-      if(f<3){walk(-9.4,-12.1);walk(-9.4,-10);}
+      if(f<FLOORS.length-1){walk(-9.4,-12.1);walk(-9.4,-10);}
     }
-    for(let f=2;f>=0;f--){
+    for(let f=FLOORS.length-2;f>=0;f--){
       walk(-6.7,-2.7);walk(-9.4,-2.7);walk(-9.4,-10.1);
       assert.ok(Math.abs(game.pos.y-FLOORS[f].y)<.01);
       if(f>0)walk(-6.7,-10.1);
@@ -65,9 +66,9 @@ test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and
   await t.test('lift boarding, every level and disembarking',()=>{
     game.pos.set(5.8,0,-16);walk(5.8,-18.8);
     game.isMultiplayer=false;
-    for(const f of [1,2,3,0]){
+    for(const f of [1,2,3,23,0]){
       game.selectElevatorFloor(f);
-      for(let j=0;j<180;j++)game.updateElevator(.05);
+      for(let j=0;j<340;j++)game.updateElevator(.05);
       assert.equal(game.lift.phase,'idle');assert.equal(game.pos.y,FLOORS[f].y);
       game.isMultiplayer=true;walk(5.8,-16);walk(5.8,-18.8);game.isMultiplayer=false;
     }
@@ -144,5 +145,28 @@ test('assembled campus: gameplay traversal, pickup targeting, cameras, drone and
     assert.ok(game.dronePosition.z>oldZ+.9);
     assert.deepEqual(game.pos.asArray(),[0,9.2,-14]);
     game.exitSurveillance();assert.equal(game.mobileInput.moveZ,0);
+  });
+  await t.test('practice blackout, flashlight, powered free exploration and survival reset',()=>{
+    game.hemiLight=new HemisphericLight('test_hemi',Vector3.Up(),scene);
+    game.flashlight=new SpotLight('test_flash',Vector3.Zero(),Vector3.Forward(),1,2,scene);
+    game.startSolo('normal','practice');
+    game.update(.05);
+    assert.equal(game.hunters.length,0);
+    assert.ok(game.hemiLight.intensity<.2);
+    assert.ok(game.zoneLights.every(z=>z.light.intensity===0));
+    assert.ok(game.flashlight.intensity>5);
+    game.toggleFlashlight();game.update(.05);
+    assert.equal(game.flashlight.intensity,0);
+    game.powerRestored=true;game.update(.05);
+    assert.ok(game.hemiLight.intensity>.6);
+    game.startSolo('normal','explore');game.update(.05);
+    assert.equal(game.hunters.length,0);
+    assert.ok(game.powerRestored);
+    assert.ok(game.inventory.some(i=>i.type==='drone'));
+    assert.equal(game.battery,100);
+    game.startSolo('normal','survival');game.update(.05);
+    assert.equal(game.hunters.length,25);
+    assert.ok(!game.powerRestored);
+    assert.ok(scene.getActiveMeshCandidates().length<scene.meshes.length);
   });
 });

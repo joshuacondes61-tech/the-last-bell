@@ -45,7 +45,7 @@ export function InfoModal({ mode, onClose }: InfoModalProps) {
                 <span>Tab · Inventory</span>
                 <span>M · Campus Map</span>
                 <span>Esc · Pause / exit feed</span>
-                <span>1–4 · Elevator floors</span>
+                <span>Lift · Select G–24F</span>
                 <span>R · Deploy / recall drone</span>
                 <span>Drone: Space / Ctrl · Up / down</span>
                 <span>Drone: WASD / drag look · Fly</span>
@@ -55,11 +55,11 @@ export function InfoModal({ mode, onClose }: InfoModalProps) {
             </div>
             <div>
               <h3 className="text-stone-100 font-medium mb-1">Exploration & Reconnaissance</h3>
-              <p>Explore four levels by elevator or west stairs. After restoring power, inspect live cameras at the Security Office console. Collect the drone in Computer Lab and scanner in EE Lab. Drone flight consumes charge and leaves your body vulnerable.</p>
+              <p>Explore 24 levels by elevator or west stairs. After restoring power, inspect live cameras at the Security Office console. Collect the drone in Computer Lab and scanner in EE Lab. Drone flight consumes charge and leaves your body vulnerable.</p>
             </div><div>
-              <h3 className="text-stone-100 font-medium mb-1">Surviving The Warden</h3>
+              <h3 className="text-stone-100 font-medium mb-1">Surviving the hunters</h3>
               <p>
-                The Warden listens for sprinting footsteps and spots flashlight beams from farther away. Kill your beam and press <span className="font-mono-tabular text-stone-100">E</span> beside lockers or reading desks to hide.
+                Two hunters patrol the ground floor. Each upper hall has a sentry. Back away as it raises its arms, then move while it retreats. Practice and Free Explore have no monsters. Kill your beam and press <span className="font-mono-tabular text-stone-100">E</span> beside lockers or reading desks to hide.
               </p>
             </div>
           </div>
