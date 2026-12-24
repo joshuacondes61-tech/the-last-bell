@@ -14,5 +14,7 @@ export function renderScale(width: number, height: number, graphics: GameSetting
   if (!mobile && !emergency) return preset;
   const longSide = emergency ? 480 : graphics === 'low' ? 640 : graphics === 'medium' ? 800 : 1000;
   const budget = emergency ? 85000 : graphics === 'low' ? 160000 : graphics === 'medium' ? 260000 : 450000;
-  return Math.max(preset, Math.max(width, height) / longSide, Math.sqrt(width * height / budget), emergency ? 1.8 : 1);
+  // Use more of the existing pixel budget on small screens without raising its cap.
+  const minimum=emergency?preset:graphics==='low'?1.55:graphics==='medium'?1.15:1;
+  return Math.max(minimum, Math.max(width, height) / longSide, Math.sqrt(width * height / budget), emergency ? 1.8 : 1);
 }

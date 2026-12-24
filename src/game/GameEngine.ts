@@ -1,3 +1,4 @@
+import { EAST,NORTH,sites,walks } from './grounds';
 import { GROUND_WALLS } from './groundPlan';
 import { createHunters, stepHunters } from './hunters';
 import { segmentHitsBox } from './navigation';
@@ -851,7 +852,7 @@ export class CampusGameEngine {
   }
   private droneCanOccupy(p:DronePoint):boolean {
     // The quadcopter has its own short collision profile, not the player's body.
-    if(p.x < -30.9 || p.x > 30.9 || p.z < (this.droneFloorY>0?-24:-20.9) || p.z > 30.9)return false;
+    if(Math.abs(p.x)>EAST-.35||Math.abs(p.z)>NORTH-.35)return false;
     if(p.x>SHAFT_BOUNDS.minX-DRONE_RADIUS&&p.x<SHAFT_BOUNDS.maxX+DRONE_RADIUS&&p.z>SHAFT_BOUNDS.minZ-DRONE_RADIUS&&p.z<SHAFT_BOUNDS.maxZ+DRONE_RADIUS)return false;
     if(this.droneFloorY>0 && Math.abs(this.getFloorHeightAt(p.x,p.z,this.droneFloorY)-this.droneFloorY)>.02)return false;
     return !this.collidesAt(p.x,p.z,DRONE_RADIUS,p.y-DRONE_HALF_HEIGHT,DRONE_HALF_HEIGHT*2,0);
@@ -1092,6 +1093,34 @@ export class CampusGameEngine {
     const m=this.materials!;
     for (const w of GROUND_WALLS) {
       this.buildApertureWall(scene,w.id,w.axis,w.fixed,w.a,w.b,0,w.h,m[w.mat],w.openings);
+    }
+    this.addWallBox(scene,'grounds',0,-.2,0,2*EAST,.24,2*NORTH,m.floorAsphaltWet,false);
+    for(const path of walks)this.addWallBox(scene,'walk',path.x,-.065,path.z,path.w,.09,path.d,m.floorConcrete,false);
+    for(const s of sites){
+      const {id,x,z,w,d}=s;
+      this.addWallBox(scene,id+'_deck',x,-.055,z,w,.11,d,s.court?m.floorWood:m.floorTile,false);
+      if(id!=='sports')this.addWallBox(scene,id+'_roof',x,s.court?6.1:4.5,z,w+.65,.22,d+.65,m.wallConcrete,false);
+      if(s.court){
+        for(const k of [-1,1]){
+          if(id==='covered')for(const j of [-1,1])this.addWallBox(scene,'support',x+k*(w/2-.2),3,z+j*(d/2-.2),.4,6,.4,m.doorMetal);
+          this.addWallBox(scene,'baseline',x+k*(w/2-1),.014,z,.11,.025,d-2,m.wallConcrete,false);
+          this.addWallBox(scene,'sideline',x,.014,z+k*(d/2-1),w-2,.025,.11,m.wallConcrete,false);
+        }
+        this.addWallBox(scene,'halfway',x,.014,z,.11,.025,d-2,m.wallConcrete,false);
+      }else{
+        for(const k of [-1,1])for(const j of [-1,1]){
+          this.addWallBox(scene,id+'_desk',x+k*4,.42,z+j*3,3,.84,1,m.deskWood);
+          this.addWallBox(scene,id+'_locker',x+k*(w/2-.65),1.1,z+j*3,.85,2.2,3,m.lockerSteel);
+        }
+        const face=Math.sign(z);
+        const sign=MeshBuilder.CreatePlane(id+'_sign',{width:4.4,height:.87},scene);
+        sign.position.set(x,3.81,z-face*(d/2+.18));
+        sign.rotation.y=face>0?0:Math.PI;
+        const mat=new PBRMaterial(id+'_signmat',scene);
+        mat.emissiveTexture=this.createSignTexture(scene,id+'_label',s.name.toUpperCase(),'UNIVERSITY  /  '+id.toUpperCase(),'#102933','#66d5bd');
+        mat.emissiveColor=Color3.White().scale(.6);
+        mat.albedoColor=Color3.Black();sign.material=mat;sign.freezeWorldMatrix();
+      }
     }
     // Columns keep the open courtyard circulation readable.
     for(const pz of [-8,0,8])for(const x of [-11,11])this.addWallBox(scene,'arcade_column_'+x+'_'+pz,x,2,pz,0.55,4,0.55,m.wallConcrete);
@@ -1744,6 +1773,8 @@ export class CampusGameEngine {
       { x: 0, z: -34, w: 26, h: 12, d: 10 },
     ];
     skyline.forEach((b, idx) => {
+      if(Math.abs(b.x)>35)b.x=Math.sign(b.x)*(EAST+10);
+      else b.z=Math.sign(b.z)*(NORTH+10);
       const mesh = MeshBuilder.CreateBox(`sky_bldg_${idx}`, { width: b.w, height: b.h, depth: b.d }, scene);
       mesh.position.set(b.x, b.h / 2 - 0.2, b.z);
       mesh.material = skyBuildingMat;
@@ -1760,7 +1791,7 @@ export class CampusGameEngine {
     // Distant silhouetted pine trees ringing outer campus grounds
     for (let i = 0; i < 16; i++) {
       const angle = (i / 16) * Math.PI * 2;
-      const dist = 34 + (i % 3) * 4;
+      const dist = 90 + (i % 3) * 4;
       const tx = Math.cos(angle) * dist;
       const tz = Math.sin(angle) * dist;
       const pine = MeshBuilder.CreateCylinder(`bg_pine_${i}`, { diameterTop: 0.2, diameterBottom: 3.4, height: 9 + (i % 4) * 2.5, tessellation: 6 }, scene);
@@ -2232,7 +2263,7 @@ export class CampusGameEngine {
     const mode = this.isMenuOrbit ? 'menu' : !this.active || this.paused ? 'paused' : 'playing';
     const zone = resolveZoneName(this.pos.x, this.pos.y, this.pos.z);
     const outdoor =
-      mode === 'menu' || zone === 'Outdoor Courtyard' || zone === '2nd Floor Courtyard Terrace';
+      mode === 'menu' || zone === 'University Walk' || zone === 'Sports Court' || zone === 'Outdoor Courtyard' || zone === '2nd Floor Courtyard Terrace';
     const monsterDistance = this.hunters.length ? Vector3.Distance(this.monsterPos,this.pos) : 999;
     this.audio.setSceneState({
       flying:this.surveillance==='drone',
@@ -3180,7 +3211,7 @@ export class CampusGameEngine {
 
     // Randomized eerie environmental audio cues (structural creaks, water drips, storm wind gusts)
     const zone = resolveZoneName(this.pos.x, this.pos.y, this.pos.z);
-    const outdoor = this.isMenuOrbit || zone === 'Outdoor Courtyard' || zone === '2nd Floor Courtyard Terrace';
+    const outdoor = this.isMenuOrbit || zone === 'University Walk' || zone === 'Sports Court' || zone === 'Outdoor Courtyard' || zone === '2nd Floor Courtyard Terrace';
     this.eerieCreakTimer -= dt;
     if (this.eerieCreakTimer <= 0) {
       this.eerieCreakTimer = 14 + Math.random() * 16;

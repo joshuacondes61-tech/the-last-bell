@@ -48,6 +48,10 @@ before publishing a multiplayer production deployment.
 
 ## Campus exploration & reconnaissance
 
+- Use the south entrance behind spawn or either north arcade for University Walk. The 132 × 108 metre grounds include eight annexes and two courts with supply pickups and cameras.
+- The vector map supports 1× to 5× zoom, dragging and Find me. Mint lines mark campus entrances.
+- Settings → Accessibility & Comfort → VHS / CRT adds scanlines and grain behind the HUD. Reduced Motion or Reduced Flashing keeps the grain still.
+
 - Solo Survival and co-op begin in a blackout. Use the flashlight until the generator is restored.
 - Solo Practice keeps the mission without hunters. Free Explore starts powered with tools and no hunters.
 - Settings lets you scale the movement stick and action buttons separately from 75% to 140%.
@@ -81,7 +85,7 @@ The landscape HUD uses compact corner vitals and collapsible objectives; the off
 
 ## Campus audio
 
-Survival and new co-op sessions open with a short security alarm and the recorded school announcement. Pause to skip the announcement. Practice and Free Explore omit both. The master volume controls these effects. The campus clips are precached for offline play.
+Survival and new co-op sessions open with a short security alarm and a 13-second excerpt of the recorded school announcement. Pause to skip the announcement. Practice and Free Explore omit both. The master volume controls these effects. The campus clips are precached for offline play.
 
 The recordings in public/assets/campus are trimmed mono edits of these supplied files.
 

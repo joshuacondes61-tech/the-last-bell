@@ -1,3 +1,4 @@
+import { district,sites } from './grounds.ts';
 import { BUILDING_BOUNDS, FLOORS, LIFT, LIFT_CALL_X, LIFT_CALL_Z, SHAFT_BOUNDS, STAIR_BOUNDS, UPPER_ROOMS, closestFloor, withinRect } from './buildingLayout.ts';
 import type { DoorDef, HidingSpotDef, RoomZoneDef, WorldItemDef } from './types';
 
@@ -625,6 +626,10 @@ for(const f of FLOORS.slice(4)){
 export const ELEVATOR_CONFIG = { ...LIFT, groundY:0, upperY:FLOORS[1].y, groundCallPos:{x:LIFT_CALL_X,y:1.25,z:LIFT_CALL_Z},upperCallPos:{x:LIFT_CALL_X,y:5.85,z:LIFT_CALL_Z} };
 export const UPPER_TERRACE_BOUNDS = { ...BUILDING_BOUNDS,floorY:FLOORS[1].y };
 
+for(const [i,s] of sites.entries()){
+  WORLD_ITEMS.push({id:'annex_'+s.id,type:i%3===0?'medkit':'battery',name:i%3===0?'First Aid Kit':'Reserve Cell',
+    description:i%3===0?'Restores health.':'Recharges the flashlight and drone.',x:s.x,y:.9,z:s.z,zone:s.name});
+}
 // Key interactable stations (generator, circuit puzzle panel, breaker switches)
 export const STATION_POSITIONS = {
   circuitPanel: { x: -24.0, y: 1.2, z: 11.4, label: 'Electrical Circuit Panel' },
@@ -669,7 +674,7 @@ export function resolveZoneName(x:number,y:number,z:number):string {
     return f.label+' · '+(room?.name||f.name);
   }
   for(const zone of CAMPUS_ZONES){if(zone.floorY>=0&&Math.abs(x-zone.x)<=zone.w/2&&Math.abs(z-zone.z)<=zone.d/2)return zone.name;}
-  return 'Campus Grounds';
+  return district(x,z)?.name??'University Walk';
 }
 
 export type FloorSurface = 'tile' | 'concrete' | 'wood' | 'asphalt' | 'metal';

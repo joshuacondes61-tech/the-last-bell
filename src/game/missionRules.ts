@@ -15,7 +15,7 @@ export function isNearGroundInteraction(player: { x: number; y: number; z: numbe
 }
 
 export function atEmergencyExit(player: { x: number; y: number; z: number }): boolean {
-  return Math.abs(player.x) < 3.5 && Math.abs(player.y) < 1.8 && player.z > 23.4;
+  return Math.abs(player.x) < 3.5 && Math.abs(player.y) < 1.8 && player.z > 23.4 && player.z < 31;
 }
 
 export function isNearFloorInteraction(player:{x:number;y:number;z:number},target:{x:number;y:number;z:number},radius:number,objectHeight=0):boolean {

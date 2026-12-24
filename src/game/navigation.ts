@@ -1,3 +1,4 @@
+import { EAST,NORTH } from './grounds.ts';
 import { GROUND_WALLS } from './groundPlan.ts';
 import { CAMPUS_DOORS } from './campusLayout.ts';
 import { SHAFT_BOUNDS } from './buildingLayout.ts';
@@ -50,12 +51,12 @@ export function blocked(a:Point,b:Point,state:Doors,r=0) {
 }
 
 // A precomputed half-metre grid keeps path searches off the rendering hot path.
-const width=129, count=width*109, radius=.29;
-const index=(p:Point)=>Math.round((p.z+22)*2)*width+Math.round((p.x+32)*2);
-const position=(i:number)=>({x:(i%width)/2-32,z:Math.floor(i/width)/2-22});
+const width=4*EAST+1, count=width*(4*NORTH+1), radius=.29;
+const index=(p:Point)=>Math.round((p.z+NORTH)*2)*width+Math.round((p.x+EAST)*2);
+const position=(i:number)=>({x:(i%width)/2-EAST,z:Math.floor(i/width)/2-NORTH});
 function fill(grid:Uint8Array,b:Box){
-  for(let z=Math.ceil((b.minZ-radius+22)*2);z<=Math.floor((b.maxZ+radius+22)*2);z++)
-    for(let x=Math.ceil((b.minX-radius+32)*2);x<=Math.floor((b.maxX+radius+32)*2);x++)grid[z*width+x]=1;
+  for(let z=Math.ceil((b.minZ-radius+NORTH)*2);z<=Math.floor((b.maxZ+radius+NORTH)*2);z++)
+    for(let x=Math.ceil((b.minX-radius+EAST)*2);x<=Math.floor((b.maxX+radius+EAST)*2);x++)grid[z*width+x]=1;
 }
 const base=new Uint8Array(count);
 for(const wall of walls)fill(base,wall);

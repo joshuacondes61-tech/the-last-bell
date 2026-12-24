@@ -185,3 +185,25 @@ html, body, #root {
   .mobile-actions > div > div { gap: 3px; }
   .mobile-actions > div > div:first-child { flex-wrap:wrap; justify-content:end; max-width:135px; }
 }
+
+.retro-screen {
+  pointer-events:none;
+  position:absolute;
+  inset:0;
+  overflow:hidden;
+  background:repeating-linear-gradient(transparent 0 2px,rgba(0,4,7,.21) 2px 3px),
+    radial-gradient(ellipse at center,transparent 52%,rgba(1,11,15,.4));
+  box-shadow:inset 0 0 14px #05181682;
+}
+.retro-grain { position:absolute; inset:-64px; opacity:.055; }
+@media (prefers-reduced-motion:no-preference) {
+  .retro-grain.rolling { animation:tape-static .8s steps(1,end) infinite; }
+}
+@keyframes tape-static {
+  0% {transform:translate(0,0)}
+  17% {transform:translate(-43px,21px)}
+  34% {transform:translate(14px,-49px)}
+  50% {transform:translate(47px,9px)}
+  67% {transform:translate(-4px,-31px)}
+  84% {transform:translate(-23px,52px)}
+}
