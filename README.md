@@ -53,6 +53,8 @@ before publishing a multiplayer production deployment.
 - Settings → Accessibility & Comfort → VHS / CRT adds scanlines and grain behind the HUD. Reduced Motion or Reduced Flashing keeps the grain still.
 
 - Solo Survival and co-op begin in a blackout. Use the flashlight until the generator is restored.
+- Practice starts in the south visitor plaza. Press E or tap the hand to speak to Officer Reyes. Request the RFID pass and tap it to enter. Scan again from the campus side to leave. Each player has their own visitor pass and crossing. The emergency exit still requires its mission objectives.
+- In Practice, follow the S marker to Mika and the I marker to Prof. Santos in Student Commons. Select a reply to ask for directions or borrow the recon drone. The map marks the guard with G. Both sides of the eight annexes have entrances.
 - Solo Practice keeps the mission without hunters. Free Explore starts powered with tools and no hunters.
 - Settings lets you scale the movement stick and action buttons separately from 75% to 140%.
 - 24 floors from the ground campus to the Sky Observatory. Each upper level has six rooms.
@@ -66,8 +68,9 @@ before publishing a multiplayer production deployment.
   Touch flight mode has its own joystick, up/down buttons, boost and drag-look.
   A clear launch point is selected automatically; the drone can slide along solid geometry
   and provides compact flight telemetry while normal player panels are hidden.
-  Flight is restricted to the deployment floor, 22m signal radius, and a 95-second charge.
-  Batteries recharge the drone; your character remains physically vulnerable during inspection.
+  Flight has no programmed range or altitude ceiling. Climb outdoors to clear roofs and boost to gain height quickly.
+  Survival and co-op keep the 95-second charge. Practice and Free Explore have unlimited flight time.
+  Batteries recharge the drone. Your character remains vulnerable during inspection.
 - Collect the motion scanner in EE Lab; G reports detected motion within 28m, with a 12s cooldown.
 - Warden uses an original articulated procedural rig with an actual stride and chase animation.
   Two hunters patrol the ground and one patrols each upper hall. Dodge during the windup and move away during recovery. Recon views and drone flight are local

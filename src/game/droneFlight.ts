@@ -2,12 +2,12 @@
 // callback uses the scene's real walls, doors and furniture at the drone height.
 export interface DronePoint {x:number;y:number;z:number}
 export interface FlightInput {strafe:number;forward:number;lift:number;boost:boolean}
-export interface FlightLimits {origin:DronePoint;floorY:number;maxRange:number;allowed:(point:DronePoint)=>boolean}
-export interface FlightResult {position:DronePoint;speed:number;status:'Hovering'|'Flying'|'Obstacle'|'Signal limit'|'Altitude limit'}
+export interface FlightLimits {allowed:(point:DronePoint)=>boolean}
+export interface FlightResult {position:DronePoint;speed:number;status:'Hovering'|'Flying'|'Obstacle'}
 export const DRONE_RADIUS=0.34;
 export const DRONE_HALF_HEIGHT=0.13;
 export const DRONE_MIN_ALTITUDE=0.42;
-export const DRONE_MAX_ALTITUDE=2.25;
+
 const clamp=(value:number,min:number,max:number)=>Math.min(max,Math.max(min,value));
 export function readFlightInput(keys:ReadonlySet<string>,touch:{moveX:number;moveZ:number;droneLift:number;sprint:boolean}):FlightInput {
   const down=(...codes:string[])=>codes.some(code=>keys.has(code))?1:0;
@@ -35,11 +35,11 @@ export function findDroneLaunch(origin:DronePoint,floorY:number,yaw:number,allow
 // tunnelling through thin doors or window frames even after a slow frame.
 export function advanceDroneFlight(position:DronePoint,yaw:number,input:FlightInput,dt:number,limits:FlightLimits):FlightResult {
   const elapsed=clamp(dt,0,0.12);
-  const speed=input.boost?5.8:3.6;
+  const speed=input.boost?12:4.5;
   const length=Math.max(1,Math.hypot(input.strafe,input.forward));
   const x=(Math.cos(yaw)*input.strafe+Math.sin(yaw)*input.forward)/length*speed*elapsed;
   const z=(-Math.sin(yaw)*input.strafe+Math.cos(yaw)*input.forward)/length*speed*elapsed;
-  const y=clamp(input.lift,-1,1)*2.15*elapsed;
+  const y=clamp(input.lift,-1,1)*(input.boost?9:3.4)*elapsed;
   const steps=Math.max(1,Math.ceil(Math.max(Math.abs(x),Math.abs(z),Math.abs(y))/0.075));
   let p={x:position.x,y:position.y,z:position.z};
   let obstruction:FlightResult['status']|null=null;
@@ -48,8 +48,7 @@ export function advanceDroneFlight(position:DronePoint,yaw:number,input:FlightIn
     for(const [axis,delta] of [['y',y],['x',x],['z',z]] as const){
       if(Math.abs(delta)<1e-7)continue;
       const next={...p,[axis]:p[axis]+delta/steps};
-      if(next.y<limits.floorY+DRONE_MIN_ALTITUDE||next.y>limits.floorY+DRONE_MAX_ALTITUDE){obstruction='Altitude limit';continue;}
-      if(Math.hypot(next.x-limits.origin.x,next.z-limits.origin.z)>limits.maxRange){obstruction='Signal limit';continue;}
+      if(next.y<DRONE_MIN_ALTITUDE){obstruction='Obstacle';continue;}
       if(!limits.allowed(next)){obstruction='Obstacle';continue;}
       p=next;
     }

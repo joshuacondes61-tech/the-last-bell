@@ -1,3 +1,4 @@
+import type {Conversation} from './campusPeople.ts';
 import type { FloorIndex, LiftState } from './buildingLayout.ts';
 export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra';
 export type CameraPerspective = 'first' | 'third';
@@ -62,6 +63,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
 export interface InventoryItem {
   id: string;
   type:
+    | 'rfid'
     | 'keycard_eng'
     | 'keycard_lab'
     | 'keycard_admin'
@@ -117,7 +119,7 @@ export interface PlayerHudState {
   rendererType: string;
   perspective: CameraPerspective;
   elapsedSec: number;
-  activeNote: { title: string; body: string } | null;
+  activeNote: { title: string; body: string } | Conversation | null;
   circuitPuzzleOpen: boolean;
 }
 

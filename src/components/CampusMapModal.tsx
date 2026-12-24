@@ -1,3 +1,4 @@
+import {gate,people} from '../game/campusPeople';
 import { sites, walks, EAST, NORTH } from '../game/grounds';
 import { useState, useRef, useLayoutEffect } from 'react';
 import { X } from 'lucide-react';
@@ -6,12 +7,13 @@ import { BUILDING_BOUNDS, FLOORS, SHAFT_BOUNDS, STAIR_BOUNDS, UPPER_ROOMS, close
 import { CCTV_CONSOLE } from '../game/surveillance';
 
 interface CampusMapModalProps {
+  practice?:boolean;
   playerPos: { x:number;y:number;z:number;yaw:number };
   powerRestored:boolean;
   exitUnlocked:boolean;
   onClose:()=>void;
 }
-export function CampusMapModal({playerPos,powerRestored,exitUnlocked,onClose}:CampusMapModalProps){
+export function CampusMapModal({practice,playerPos,powerRestored,exitUnlocked,onClose}:CampusMapModalProps){
   const playerFloor=closestFloor(playerPos.y);
   const [floor,setFloor]=useState<FloorIndex>(playerFloor);
   const sx=(x:number)=>(x+33)*10, sy=(z:number)=>(33-z)*10;
@@ -77,7 +79,8 @@ export function CampusMapModal({playerPos,powerRestored,exitUnlocked,onClose}:Ca
           {floor===0&&<>
             {walks.map((p,i)=><rect key={i} x={sx(p.x-p.w/2)} y={sy(p.z+p.d/2)} width={p.w*10} height={p.d*10} fill="#33464a"/>)}
             {sites.map(s=>room('site_'+s.id,s.name,s.x-s.w/2,s.x+s.w/2,s.z-s.d/2,s.z+s.d/2,s.court?'#185449':'#233c46'))}
-            {sites.filter(s=>!s.court).map(s=><path key={s.id} d={'M'+sx(s.x-1.8)+' '+sy(s.z-Math.sign(s.z)*s.d/2)+'h36'} stroke="#71e7c3" strokeWidth="5"/>)}
+            {room('plaza','RFID',gate.x-6,gate.x+6,-54,gate.z,'#553a21')}
+            {sites.filter(s=>!s.court).flatMap(s=>[-1,1].map(side=><path key={s.id+side} d={'M'+sx(s.x-1.8)+' '+sy(s.z-side*s.d/2)+'h36'} stroke="#71e7c3" strokeWidth="5"/>))}
           </>}
           {floor===0?CAMPUS_ZONES.filter(z=>z.floorY===0).map(z=>room(z.id,({courtyard:'Courtyard',entrance:'Entrance',admin:'Admin',security:'Security',restrooms:'Restrooms',hall_west:'W. Hall',hall_east:'E. Hall',eng_classroom:'Eng. Room',ee_lab:'EE Lab',computer_lab:'Comp. Lab',faculty:'Faculty',clinic:'Clinic',library:'Library',canteen:'Canteen',storage:'Storage',hidden_passage:'Passage',emergency_exit:'EXIT'} as Record<string,string>)[z.id]??z.name,z.x-z.w/2,z.x+z.w/2,z.z-z.d/2,z.z+z.d/2,z.outdoor?'#131b26':'#181c24')):<>
             {room('hall','',BUILDING_BOUNDS.minX,BUILDING_BOUNDS.maxX,BUILDING_BOUNDS.minZ,BUILDING_BOUNDS.maxZ,'#19252c')}
@@ -88,10 +91,14 @@ export function CampusMapModal({playerPos,powerRestored,exitUnlocked,onClose}:Ca
           {CAMPUS_DOORS.filter(d=>closestFloor(d.y)===floor).map(d=><line key={d.id} x1={sx(d.x-Math.cos(d.rotationY)*d.width/2)} x2={sx(d.x+Math.cos(d.rotationY)*d.width/2)} y1={sy(d.z+Math.sin(d.rotationY)*d.width/2)} y2={sy(d.z-Math.sin(d.rotationY)*d.width/2)} stroke="#bfc7cc" strokeWidth="2.2"/>)}
           {floor===0&&<>{mark(STATION_POSITIONS.circuitPanel.x,STATION_POSITIONS.circuitPanel.z,'#38bdf8')}{mark(STATION_POSITIONS.generator.x,STATION_POSITIONS.generator.z,powerRestored?'#22c55e':'#f59e0b')}{mark(STATION_POSITIONS.emergencyExit.x,STATION_POSITIONS.emergencyExit.z,exitUnlocked?'#22c55e':'#dc2626')}{mark(CCTV_CONSOLE.x,CCTV_CONSOLE.z,'#5eead4')}</>}
           {floor===0&&[[0,-21.2],[-14,23],[14,23]].map(([x,z])=><path key={x} d={'M'+sx(x-1.8)+' '+sy(z)+'h36'} stroke="#71e7c3" strokeWidth="5"/>)}
+          {floor===0&&people.filter(p=>practice||p.id==='guard').map(p=><g key={p.id} transform={`translate(${sx(p.x)},${sy(p.z)})`}>
+            <circle r="12" fill="#facc77" stroke="#452907" strokeWidth="2"/>
+            <text fill="#261600" fontWeight="bold" fontSize="15" textAnchor="middle" y="5">{p.id[0].toUpperCase()}</text>
+          </g>)}
           {floor===playerFloor&&<g transform={`translate(${sx(playerPos.x)},${sy(playerPos.z)}) rotate(${playerPos.yaw*180/Math.PI})`}><polygon points="0,-14 10,10 0,6 -10,10" fill="#f8fafc" stroke="#b91c1c" strokeWidth="1.2"/></g>}
         </svg>
       </div>
-      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-stone-400"><span>Drag to pan · White arrow is you</span><span>Grey line · Door</span>{floor===0&&<><span>Mint line · Walkway entrance</span><span>Blue · Circuit</span><span>Amber/green · Generator</span><span>Mint · CCTV</span><span>Red/green · Exit</span></>}</div>
+      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-stone-400"><span>Drag to pan · White arrow is you</span><span>Grey line · Door</span>{floor===0&&<><span>Mint line · Walkway entrance</span><span className="text-amber-200">G · Guard{practice?' / S · Student / I · Instructor':''}</span><span>Blue · Circuit</span><span>Amber/green · Generator</span><span>Mint · CCTV</span><span>Red/green · Exit</span></>}</div>
     </div>
   </div>;
 }
