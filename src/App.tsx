@@ -22,7 +22,7 @@ import { CAMERA_FEEDS } from './game/surveillance';
 import { CampusGameEngine } from './game/GameEngine';
 import {
   DEFAULT_SETTINGS,
-  type DifficultyLevel,
+  type DifficultyLevel, type SoloMode,
   type GamePhase,
   type GameSettings,
   type PlayerHudState,
@@ -207,6 +207,8 @@ function GameShell() {
   const [networkStatus, setNetworkStatus] = useState<'idle' | 'connecting' | 'online' | 'reconnecting'>('idle');
   const pendingRoom = useRef(false);
   const activeMatch = useRef<string | null>(null);
+  const [soloMode,setSoloMode]=useState<SoloMode>('survival');
+  const currentMode=useRef<SoloMode>('survival');
   const [soloDifficulty, setSoloDifficulty] = useState<DifficultyLevel>('normal');
   const [phase, setPhase] = useState<GamePhase>('menu');
   const [modal, setModal] = useState<OverlayModal>('none');
@@ -297,6 +299,7 @@ function GameShell() {
         if (document.pointerLockElement === canvasRef.current) {
           document.exitPointerLock?.();
         }
+        if(currentMode.current!=='survival')return;
         void recordMatchResult({
           profile: profileRef.current,
           roomCode: mpRef.current?.roomCode || 'SOLO',
@@ -367,6 +370,7 @@ function GameShell() {
             activeMatch.current = matchKey;
             setHud(INITIAL_HUD);
             setModal('none');
+            currentMode.current='survival';
             engine.startMultiplayer(mp, voice, snap);
             setPhase('playing');
           }
@@ -494,7 +498,8 @@ function GameShell() {
     setEndResult(null);
     setHud(INITIAL_HUD);
     setPhase('playing');
-    engineRef.current?.startSolo(soloDifficulty);
+    currentMode.current=soloMode;
+    engineRef.current?.startSolo(soloDifficulty,soloMode);
   };
 
   const handleCreateRoom = async () => {
@@ -592,7 +597,8 @@ function GameShell() {
   const isRoomHost = Boolean(roomState && roomState.hostId === mpRef.current?.playerId);
 
   return (
-    <div className="relative w-full h-full overflow-hidden bg-[#07080a] text-[#ece9e4]">
+    <div className="relative w-full h-full overflow-hidden bg-[#07080a] text-[#ece9e4]"
+      style={{'--stick-size':settings.stickSize/100,'--action-size':settings.buttonSize/100} as React.CSSProperties}>
       {/* Live 3D Campus Viewport (always mounted behind menus and during play) */}
       <canvas ref={canvasRef} tabIndex={-1} className="w-full h-full block outline-none touch-none" />
 
@@ -758,22 +764,28 @@ function GameShell() {
               CAMPUS NIGHTMARE
             </p>
             <p className="text-sm text-stone-300/90 mt-4 leading-relaxed max-w-md">
-              Power failed at midnight. The doors are sealed, the storm is breaking over the courtyard, and The Warden hunts by sound and light.
+              {{survival:'Survive the blackout. Restore power and escape the hunters.',practice:'No monsters. Learn the campus, solve the circuit and escape during a blackout.',explore:'No monsters or mission timer. Explore all 24 floors with power, drone and scanner ready.'}[soloMode]}
             </p>
 
             <nav className="mt-5 sm:mt-6 flex flex-col items-start gap-2">
-              <label className="w-64 flex items-center justify-between gap-3 bg-black/50 border border-white/15 px-4 py-2 text-xs text-stone-300">
+              <div className="flex flex-wrap gap-1" aria-label="Solo mode">
+                {(['survival','practice','explore'] as const).map(id=><button key={id} aria-pressed={soloMode===id} onClick={()=>setSoloMode(id)}
+                  className={'px-3 py-2 text-xs border rounded '+(soloMode===id?'bg-red-950 border-red-400 text-white':'bg-black/60 border-white/20 text-stone-300')}>
+                  {{survival:'Survival',practice:'Practice',explore:'Free Explore'}[id]}
+                </button>)}
+              </div>
+              {soloMode==='survival'&&<label className="w-64 flex items-center justify-between gap-3 bg-black/50 border border-white/15 px-4 py-2 text-xs text-stone-300">
                 Solo difficulty
                 <select aria-label="Solo difficulty" value={soloDifficulty} onChange={(e) => setSoloDifficulty(e.target.value as DifficultyLevel)} className="bg-[#111318] text-stone-100 py-1">
                   <option value="normal">Normal</option><option value="hard">Hard</option><option value="nightmare">Nightmare</option>
                 </select>
-              </label>
+              </label>}
               <button
                 disabled={engineStatus !== 'ready' || networkStatus === 'connecting'}
                 onClick={handlePlaySolo}
                 className="w-64 flex items-center justify-between px-5 py-3 disabled:opacity-40 disabled:cursor-not-allowed bg-red-800 hover:bg-red-700 text-stone-50 text-sm font-medium tracking-wide transition-colors"
               >
-                <span>{engineStatus === 'loading' ? 'Loading campus…' : 'Play Solo'}</span>
+                <span>{engineStatus === 'loading' ? 'Loading campus…' : {survival:'Play Solo',practice:'Start Practice',explore:'Free Explore'}[soloMode]}</span>
                 <Play className="w-4 h-4" />
               </button>
               <button
@@ -982,10 +994,13 @@ function GameShell() {
           )}
 
           {hud.lift?.aboard && !hud.surveillance && (
-            <div className="lift-panel fixed z-40 top-24 left-1/2 -translate-x-1/2 bg-[#10171c]/95 border border-teal-400/35 px-3 py-2 text-center shadow-xl">
+            <div className="lift-panel fixed z-40 top-1/2 -translate-y-1/2 left-1/2 -translate-x-1/2 bg-[#10171c]/95 border border-teal-400/35 px-3 py-2 text-center shadow-xl">
               <div className="text-[10px] uppercase tracking-widest text-teal-300">Service lift · {hud.lift.phase==='idle'?'Select floor':hud.lift.phase+' to '+FLOORS[hud.lift.target].label}</div>
-              <div className="flex gap-2 mt-2">{FLOORS.map(f=><button key={f.index} onClick={()=>engineRef.current?.selectElevatorFloor(f.index)} disabled={hud.lift?.phase!=='idle'||hud.lift?.floor===f.index} className={'min-w-10 h-10 border text-sm font-bold '+(hud.lift?.floor===f.index?'border-teal-300 bg-teal-700 text-white':'border-white/25 bg-black/60 text-white disabled:opacity-40')} title={f.name}>{f.label}</button>)}</div>
-              <div className="desktop-vitals hidden sm:block text-[10px] text-stone-400 mt-1">Keyboard 1–4</div>
+              {hud.lift.phase==='idle'&&<div className="grid grid-cols-6 gap-1 mt-2">
+                {FLOORS.map(f=><button key={f.index} onClick={()=>engineRef.current?.selectElevatorFloor(f.index)}
+                  disabled={hud.lift?.floor===f.index} className={'w-10 h-9 rounded border text-xs font-semibold '+(hud.lift?.floor===f.index?'border-teal-300 bg-teal-700 text-white':'border-white/25 bg-black/60 text-white hover:bg-teal-900')}
+                  title={f.name}>{f.label}</button>)}
+              </div>}
             </div>
           )}
           {!hud.surveillance&&!hud.lift?.aboard&&<div className="player-tools fixed z-40 top-[4.5rem] right-4 flex flex-wrap justify-end gap-1.5 max-w-[52vw]">
@@ -996,6 +1011,7 @@ function GameShell() {
           <div className="player-objectives fixed top-3 left-3 z-20 max-w-[43vw] sm:max-w-[230px]">
             <div className="bg-black/50 border border-white/10 rounded px-2 py-1.5 pointer-events-none">
               <div className="text-[11px] text-stone-200 font-medium truncate">{hud.currentZone}</div>
+              {currentMode.current!=='survival'&&<div className="text-[10px] text-teal-300">{currentMode.current==='practice'?'Practice':'Free Explore'}</div>}
               {hud.hiding && <div className="text-[10px] text-amber-300">Hidden</div>}
             </div>
             <div className="touch-controls touch-vitals pointer-events-none mt-1">

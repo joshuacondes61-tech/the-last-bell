@@ -151,7 +151,7 @@ html, body, #root {
   .player-utilities, .player-objectives { top: max(8px,env(safe-area-inset-top)); }
   .game-toast { top: max(8px,env(safe-area-inset-top)); max-width: 30vw; font-size: 10px; }
   .mobile-player-controls .mobile-look { left: 40%; right: 0; bottom: 0; top: 85px; }
-  .lift-panel { top: 28%; padding: 6px; }
+  .lift-panel { padding: 6px; }
   .player-interaction { max-width: 32vw; left: 46%; bottom: max(10px,env(safe-area-inset-bottom)); }
   .player-utilities button { padding: 7px; }
   .player-utilities { gap: 4px; }
@@ -175,4 +175,13 @@ html, body, #root {
 }
 @media (any-pointer: coarse) and (orientation: landscape) and (max-width: 780px) {
   .game-toast { top: 90px; max-width: 48vw; }
+}
+
+.mobile-stick, .drone-stick { transform:scale(var(--stick-size,1)); transform-origin:bottom left; }
+.mobile-actions, .drone-actions { transform:scale(var(--action-size,1)); transform-origin:bottom right; }
+.lift-panel { max-height: min(75dvh, 240px); overflow-y:auto; touch-action:pan-y; }
+@media (max-width: 480px) and (orientation: portrait) {
+  .mobile-actions { max-width: 56vw; }
+  .mobile-actions > div > div { gap: 3px; }
+  .mobile-actions > div > div:first-child { flex-wrap:wrap; justify-content:end; max-width:135px; }
 }

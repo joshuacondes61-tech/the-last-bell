@@ -603,7 +603,7 @@ export const WORLD_ITEMS: WorldItemDef[] = [
     z: -14.7,
     zone: '2F Academic Terrace',
     noteText:
-      'The service lift runs on an isolated emergency battery bank. G, 2F, 3F and 4F are all accessible. If the doors are busy, take the west switchback staircase. Keep the doorway clear and never cross a closed landing door.',
+      'The service lift runs on an isolated emergency battery bank. All 24 floors are accessible. If the doors are busy, take the west switchback staircase. Keep the doorway clear and never cross a closed landing door.',
   },
 ];
 
@@ -615,6 +615,13 @@ WORLD_ITEMS.push(
   { id:'item_med_4f', type:'medkit', name:'Archive First Aid Kit', description:'Restores up to 50 health.', x:-7.2,y:14.7,z:-18.8,zone:'Records Archive' },
   { id:'item_note_4f', type:'note', name:'Last Bell Records', description:'An abandoned campus incident log.', x:0.7,y:14.7,z:-19,zone:'Observation Room',noteText:'The upper floors were evacuated first. The emergency key is still in the Security Office on the ground floor. If you hear the bell, take the stairs instead of waiting in the lift lobby.' }
 );
+for(const f of FLOORS.slice(4)){
+  const room=UPPER_ROOMS.find(r=>r.floor===f.index&&r.doorX===(f.index%2?13.5:-25))!;
+  const med=f.index%3===0;
+  WORLD_ITEMS.push({id:'supply_'+f.index,type:med?'medkit':'battery',name:med?'First Aid Kit':'Spare Battery',
+    description:med?'Restores up to 50 health.':'Recharges your flashlight and drone.',zone:room.name,
+    x:room.doorX+1.5,y:f.y+.9,z:-19.35});
+}
 export const ELEVATOR_CONFIG = { ...LIFT, groundY:0, upperY:FLOORS[1].y, groundCallPos:{x:LIFT_CALL_X,y:1.25,z:LIFT_CALL_Z},upperCallPos:{x:LIFT_CALL_X,y:5.85,z:LIFT_CALL_Z} };
 export const UPPER_TERRACE_BOUNDS = { ...BUILDING_BOUNDS,floorY:FLOORS[1].y };
 

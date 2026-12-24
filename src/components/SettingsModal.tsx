@@ -34,6 +34,28 @@ export function SettingsModal({ settings, rendererType, onChange, onClose }: Set
         </div>
 
         <div className="p-6 space-y-6 overflow-y-auto flex-1">
+          <section className="space-y-3">
+            <div className="flex justify-between items-center">
+              <h3 className="text-sm font-medium text-white">Touch controls</h3>
+              <button className="text-xs text-teal-300 px-2 py-1" onClick={()=>onChange({...settings,stickSize:100,buttonSize:100})}>Reset sizes</button>
+            </div>
+            <div className="grid gap-4 sm:grid-cols-2">
+              {(['stickSize','buttonSize'] as const).map(key=><label key={key} className="text-sm text-stone-200">
+                <span className="flex justify-between">{key==='stickSize'?'Joystick':'Action buttons'}<output className="font-mono text-teal-300">{settings[key]}%</output></span>
+                <input className="w-full h-8 accent-teal-400" type="range" min={75} max={140} step={5} value={settings[key]} onChange={e=>update(key,Number(e.target.value))}/>
+              </label>)}
+            </div>
+            <div aria-hidden="true" className="flex h-28 items-center justify-between px-6 rounded-lg bg-black/40 border border-white/10">
+              <span className="rounded-full border border-white/25 flex justify-center items-center bg-white/5" style={{width:72*settings.stickSize/100,height:72*settings.stickSize/100}}>
+                <span className="w-2/5 h-2/5 rounded-full bg-white/30"/>
+              </span>
+              <div className="flex gap-2 items-center" style={{transform:'scale('+settings.buttonSize/100+')',transformOrigin:'right'}}>
+                <span className="rounded-full border border-white/25 grid place-items-center w-10 h-10 text-xs">Run</span>
+                <span className="rounded-full border border-red-400 bg-red-800 grid place-items-center w-12 h-12 text-xs">Use</span>
+              </div>
+            </div>
+            <p className="text-xs text-stone-400">Applies to walking and drone flight.</p>
+          </section>
           <div>
             <span className="text-xs text-stone-400 block mb-2">Graphics Preset</span>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">

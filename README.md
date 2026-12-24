@@ -48,8 +48,11 @@ before publishing a multiplayer production deployment.
 
 ## Campus exploration & reconnaissance
 
-- Ground campus, 2F academic terrace, 3F laboratories, 4F records/observatory.
-  Use the west switchback stairs or select a lift destination with keys 1–4 / touch buttons.
+- Solo Survival and co-op begin in a blackout. Use the flashlight until the generator is restored.
+- Solo Practice keeps the mission without hunters. Free Explore starts powered with tools and no hunters.
+- Settings lets you scale the movement stick and action buttons separately from 75% to 140%.
+- 24 floors from the ground campus to the Sky Observatory. Each upper level has six rooms.
+  Use the west switchback stairs or select a lift destination with the in-cab floor selector.
   Elevator movement, landing interlocks and door obstructions are synchronized in co-op.
 - Real masonry apertures, glazed windows, swing doors, upper-room furnishings, and floor-aware pickups.
 - Restore generator power, then interact with the CCTV console inside the Security Office.
@@ -63,7 +66,7 @@ before publishing a multiplayer production deployment.
   Batteries recharge the drone; your character remains physically vulnerable during inspection.
 - Collect the motion scanner in EE Lab; G reports detected motion within 28m, with a 12s cooldown.
 - Warden uses an original articulated procedural rig with an actual stride and chase animation.
-  The Warden's existing AI patrol remains ground-floor. Recon views and drone flight are local
+  Two hunters patrol the ground and one patrols each upper hall. Dodge during the windup and move away during recovery. Recon views and drone flight are local
   to the operator; teammate/monster positions in the feeds are from the real co-op simulation.
 
 Run the automated building geometry, lift state machine, camera coverage, tool ownership and

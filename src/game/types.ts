@@ -18,7 +18,10 @@ export interface CharacterAppearance {
   accessory: AccessoryType;
 }
 
+export type SoloMode = 'survival' | 'practice' | 'explore';
 export interface GameSettings {
+  stickSize: number;
+  buttonSize: number;
   graphics: GraphicsPreset;
   mouseSensitivity: number;
   touchSensitivity: number;
@@ -37,6 +40,8 @@ export interface GameSettings {
 
 export const DEFAULT_SETTINGS: GameSettings = {
   graphics: 'high',
+  stickSize: 100,
+  buttonSize: 100,
   mouseSensitivity: 1.0,
   touchSensitivity: 1.0,
   fov: 72,
@@ -119,6 +124,8 @@ export type MonsterAIState =
   | 'patrol'
   | 'investigate'
   | 'search'
+  | 'strike'
+  | 'retreat'
   | 'chase'
   | 'lost'
   | 'check_hiding';
@@ -181,6 +188,7 @@ export interface RoomSnapshot {
   exitUnlocked: boolean;
   lift:LiftState;
   monster: NetMonsterState;
+  hunters?: NetMonsterState[];
   objectives: ObjectiveState[];
   startedAtMs: number;
   elapsedSec: number;
